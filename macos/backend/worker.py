@@ -582,7 +582,7 @@ def fit_to_context(text, before, vocabulary=()):
         protected = {entry.get("word", "").split(" ")[0] for entry in vocabulary} | {"I", "I'm", "I've", "I'll", "I'd"}
         if first and first.group(1) not in protected and not re.search(r"\b" + re.escape(first.group(1)) + r"\b", before):
             word_lower = first.group(1).casefold()
-            if word_lower not in MONTHS_DAYS:
+            if word_lower not in MONTHS_DAYS and word_lower not in KNOWN_PROPER_NOUNS:
                 try:
                     from memory import COMMON, in_dictionary
                     ordinary = word_lower in COMMON or in_dictionary(word_lower)
@@ -779,6 +779,11 @@ MONTHS_DAYS = {
     "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
     "january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december",
 }
+KNOWN_PROPER_NOUNS = {
+    "github", "macos", "iphone", "ipad", "youtube", "google", "openai", "claude",
+    "whisper", "qwen", "dictait", "parakeet", "chatgpt", "gemini", "codex", "slack",
+    "whatsapp", "obsidian", "notion", "vercel", "apple", "microsoft", "linux", "windows",
+}
 
 
 def fix_spurious_title_case(text, vocabulary=()):
@@ -787,7 +792,7 @@ def fix_spurious_title_case(text, vocabulary=()):
     if not text:
         return text
     protected = {w.casefold() for entry in vocabulary for w in re.findall(r"[^\W_][\w']*", str(entry.get("word", "")))}
-    protected |= MONTHS_DAYS | {"i", "i'm", "i've", "i'll", "i'd", "github", "macos", "iphone", "ipad", "youtube", "google", "openai", "claude", "whisper", "qwen", "dictait", "parakeet"}
+    protected |= MONTHS_DAYS | KNOWN_PROPER_NOUNS | {"i", "i'm", "i've", "i'll", "i'd"}
 
     def fix_sentence(sent):
         alpha = re.findall(r"\b[A-Za-z][A-Za-z']*\b", sent)
