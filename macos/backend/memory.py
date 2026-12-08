@@ -127,10 +127,11 @@ class MemoryStore:
             """, (search, search, limit)).fetchall()
             relevant += neighbors
         recent = self.db.execute("SELECT term FROM terms ORDER BY last_used DESC,uses DESC LIMIT ?", (limit * 2,)).fetchall()
-        # Guessed terms (kind "term") must look like names; older versions learned "Let" or "Climb".
+        # Only genuine proper nouns, OOV names and titled product/project names become spelling hints;
+        # topics and ordinary lowercase English words must never bias Whisper or rewrite casing.
         kinds = dict(self.db.execute("SELECT term, kind FROM terms").fetchall())
         terms = [term for term in dict.fromkeys(row[0] for row in relevant + recent)
-                 if (name_like(term) if kinds.get(term, "term") == "term" else meaningful(term))][:limit]
+                 if spelling_worthy(term, kinds.get(term, "term"))][:limit]
         return [{"word": term, "alias": ""} for term in terms]
 
     def search(self, query, limit=10):
@@ -329,13 +330,39 @@ def in_dictionary(word):
 def name_like(term):
     """A guessed term must contain a word that is neither everyday, filler, nor in the dictionary,
     so a capitalized "Climb", "Things", "Uhh" or "Who" never becomes a spelling hint."""
-    words = WORD_RE.findall(term.casefold())
+    raw_words = WORD_RE.findall(term)
+    words = [word.casefold() for word in raw_words]
     if not words or all(_is_filler(word) for word in words):
         return False
     if len(words) == 1:
         return not in_dictionary(words[0])
-    # "Whisper Turbo" reads as a name; "To Climb" or "Needed Things" is an ordinary capitalized phrase.
-    return not any(_is_filler(word) for word in words) or any(not _is_filler(word) and not in_dictionary(word) for word in words)
+    if any(not _is_filler(word) and not in_dictionary(word) for word in words):
+        return True
+    # Multi-word phrases built from dictionary words only qualify when every word is non-common
+    # and explicitly titled ("Whisper Turbo", not "bullet points" or "login page").
+    alpha = [word for word in raw_words if any(ch.isalpha() for ch in word)]
+    return (bool(alpha)
+            and not any(_is_filler(word) for word in words)
+            and all(word[:1].isupper() or not word[:1].isascii() for word in alpha))
+
+
+def spelling_worthy(term, kind="term"):
+    """True only for proper nouns, OOV names and titled product/project names safe as STT/LLM hints.
+    Topics and ordinary English words are kept for search/notes only and never fed back to speech models."""
+    if kind == "topic":
+        return False
+    if kind == "person":
+        raw_words = WORD_RE.findall(term)
+        words = [word.casefold() for word in raw_words]
+        if not words or all(_is_filler(word) for word in words):
+            return False
+        # Many real first names ("Maya", "Grace", "Mark") also exist in /usr/share/dict/words,
+        # and non-Latin scripts (Devanagari, CJK, etc.) have no uppercase/lowercase distinction.
+        alpha = [word for word in raw_words if any(ch.isalpha() for ch in word)]
+        return (bool(alpha)
+                and not any(_is_filler(word) for word in words)
+                and all(word[:1].isupper() or not word[:1].isascii() for word in alpha))
+    return name_like(term)
 
 
 def fallback_entities(text):

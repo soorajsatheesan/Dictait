@@ -2,8 +2,8 @@ import { app, clipboard, globalShortcut, shell, systemPreferences } from 'electr
 import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { EventEmitter } from 'node:events'
-import { mkdirSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { mkdirSync, readdirSync, writeFileSync } from 'node:fs'
+import { basename, dirname, join } from 'node:path'
 import {
   HOLD_TO_TALK_MS, MAX_DICTATION_SECONDS, SNIPPET_CHARS, SNIPPET_LIMIT, TRIGGER_CHARS, type AppState, type HistoryEntry, type Microphone,
   type Phase, type RecorderOptions, type CorrectionDraft, type Destination, type Settings, type Snippet, type Suggestion, type Tones,
@@ -76,6 +76,13 @@ const toneApps: Record<keyof Tones, RegExp> = {
 
 /** In a browser the tab decides, by its window title. */
 const browsers = /^(com\.apple\.Safari|com\.google\.Chrome|com\.brave\.Browser|company\.thebrowser\.(Browser|dia)|org\.mozilla\.firefox|com\.microsoft\.edgemac|com\.operasoftware\.Opera|com\.vivaldi\.Vivaldi|ai\.perplexity\.comet)$/
+const tabURLs: [keyof Tones, RegExp][] = [
+  ['ai', /(?:^|\/\/|\.)(chatgpt\.com|chat\.openai\.com|claude\.ai|gemini\.google\.com|perplexity\.ai|t3\.chat|grok\.com|copilot\.microsoft\.com|poe\.com)\b/i],
+  ['email', /(?:^|\/\/|\.)(mail\.google\.com|outlook\.(?:live|office|office365)\.com|mail\.proton\.me|fastmail\.com|mail\.superhuman\.com|app\.hey\.com)\b/i],
+  ['messaging', /(?:^|\/\/|\.)(app\.slack\.com|web\.whatsapp\.com|discord\.com|web\.telegram\.org|teams\.microsoft\.com|messenger\.com)\b/i],
+  ['code', /(?:^|\/\/|\.)(github\.com|gitlab\.com|linear\.app)\b/i],
+  ['docs', /(?:^|\/\/|\.)(docs\.google\.com|notion\.so|notion\.site|coda\.io|paper\.dropbox\.com)\b/i]
+]
 const tabTitles: [keyof Tones, RegExp][] = [
   ['ai', /\b(ChatGPT|Claude|Gemini|Perplexity|Codex|T3 Chat|Grok|Copilot)\b/i],
   ['email', /\b(Gmail|Outlook|Proton Mail|Fastmail|Superhuman|Hey\.com)\b|\bInbox\b/i],
@@ -86,12 +93,67 @@ const tabTitles: [keyof Tones, RegExp][] = [
 const agentTitles = /✳|\b(claude|codex|gemini|aider|opencode)\b/i
 
 /** The kind of app the text is going into, for its tone and how Dictait writes there. */
-export function appKind(bundle: string, title = ''): keyof Tones | '' {
-  if (browsers.test(bundle)) return tabTitles.find(([, pattern]) => pattern.test(title))?.[0] ?? ''
+export function appKind(bundle: string, title = '', url = ''): keyof Tones | '' {
+  if (browsers.test(bundle)) {
+    if (url) {
+      const fromURL = tabURLs.find(([, pattern]) => pattern.test(url))?.[0]
+      if (fromURL) return fromURL
+    }
+    return tabTitles.find(([, pattern]) => pattern.test(title))?.[0] ?? ''
+  }
   for (const [kind, pattern] of Object.entries(toneApps) as [keyof Tones, RegExp][]) {
     if (pattern.test(bundle)) return kind === 'code' && agentTitles.test(title) ? 'ai' : kind
   }
   return ''
+}
+
+const GENERIC_PATH_SEGMENTS = new Set([
+  'users', 'desktop', 'documents', 'downloads', 'projects', 'code', 'dev', 'src', 'app', 'lib', 'out',
+  'dist', 'build', 'bin', 'main', 'index', 'public', 'private', 'var', 'tmp', 'home', 'volumes'
+])
+
+/** Ephemeral file and project names from the focused IDE/editor window; never persisted to memory. */
+export function extractContextTerms(target: FocusInfo | null): string[] {
+  if (!target || target.secure) return []
+  const found: string[] = []
+  const push = (value: string) => {
+    const clean = value.trim()
+    if (clean.length < 3 || clean.length > 60) return
+    if (GENERIC_PATH_SEGMENTS.has(clean.toLowerCase())) return
+    found.push(clean)
+  }
+  if (target.window) {
+    for (const match of target.window.matchAll(/\b[\w.-]+\.(?:ts|tsx|js|jsx|cjs|mjs|py|swift|rs|go|md|json|yml|yaml|css|html|sh|sql)\b/gi)) {
+      push(match[0])
+      push(match[0].replace(/\.[^.]+$/, ''))
+    }
+  }
+  if (target.document) {
+    try {
+      const decoded = target.document.startsWith('file://')
+        ? decodeURIComponent(target.document.replace(/^file:\/\//, ''))
+        : target.document
+      if (decoded.startsWith('/')) {
+        const file = basename(decoded)
+        push(file)
+        push(file.replace(/\.[^.]+$/, ''))
+        let dir = dirname(decoded)
+        for (let depth = 0; depth < 3 && dir && dir !== '/'; depth++) {
+          push(basename(dir))
+          dir = dirname(dir)
+        }
+        const parent = dirname(decoded)
+        try {
+          for (const entry of readdirSync(parent).slice(0, 40)) {
+            if (entry.startsWith('.') || entry === 'node_modules') continue
+            push(entry)
+            if (found.length >= 24) break
+          }
+        } catch { /* directory unreadable or synthetic */ }
+      }
+    } catch { /* malformed file URL */ }
+  }
+  return [...new Set(found)].slice(0, 20)
 }
 
 /** "Hey, make that shorter" works on the last dictation for this long after it was pasted. */
@@ -166,7 +228,7 @@ export class Coordinator extends EventEmitter {
     super()
     this.state = {
       phase: 'preparing', message: 'Loading your local models…', notice: '', recordingStartedAt: null,
-      transcript: '', timing: '', detectedLanguage: this.stored.detectedLanguage,
+      transcript: '', rawTranscript: '', timing: '', detectedLanguage: this.stored.detectedLanguage,
       microphoneAllowed: false, accessibilityAllowed: false, shortcutRegistered: false, correctionShortcutRegistered: false,
       launchAtLogin: false, loginNeedsApproval: false, rememberedTerms: 0,
       settings: this.settings, vocabulary: this.personal.vocabulary, snippets: this.personal.snippets, recovered: [],
@@ -177,9 +239,9 @@ export class Coordinator extends EventEmitter {
   }
 
   get settings(): Settings {
-    const { backend, language, cleanup, autoPaste, smartFormatting, writingStyle, memoryMode, learnCorrections, appearance,
+    const { backend, language, cleanup, cleanupLevel, cleanupModel, autoPaste, smartFormatting, writingStyle, memoryMode, learnCorrections, appearance,
       useContext, voiceEdits, appTones, tones, microphone, setupDone, autoUpdate, feedbackSounds, shortcuts, whileRecording } = this.stored
-    return { backend, language, cleanup, autoPaste, smartFormatting, writingStyle, memoryMode, learnCorrections, appearance,
+    return { backend, language, cleanup, cleanupLevel, cleanupModel, autoPaste, smartFormatting, writingStyle, memoryMode, learnCorrections, appearance,
       useContext, voiceEdits, appTones, tones: { ...tones }, microphone, setupDone, autoUpdate, feedbackSounds, shortcuts: { ...shortcuts }, whileRecording }
   }
 
@@ -416,7 +478,7 @@ export class Coordinator extends EventEmitter {
     this.clearWatchdog()
     this.setPhase('preparing', 'Preparing local models. The first download can take a few minutes.')
     try {
-      this.worker.start(this.stored.backend, this.stored.cleanup)
+      this.worker.start(this.stored.backend, this.stored.cleanup, this.stored.cleanupModel)
     } catch (error) {
       this.setPhase('failed', (error as Error).message)
     }
@@ -661,15 +723,17 @@ export class Coordinator extends EventEmitter {
   }
 
   private requestOptions(): Record<string, unknown> {
-    const { language, cleanup, memoryMode, smartFormatting, writingStyle, learnCorrections, useContext } = this.stored
+    const { language, cleanup, cleanupLevel, memoryMode, smartFormatting, writingStyle, learnCorrections, useContext } = this.stored
     const target = this.target
-    const kind = target && this.stored.appTones ? appKind(target.app, target.window) : ''
+    const kind = target && this.stored.appTones ? appKind(target.app, target.window, target.url ?? '') : ''
     const tone = kind ? this.stored.tones[kind] : ''
     const style = [writingStyle.slice(0, 300), tone && `In ${target?.appName}: ${tone}`].filter(Boolean).join('\n')
     const last = this.lastPasted && Date.now() - this.lastPasted.at < FOLLOW_UP_MS ? this.lastPasted.text : ''
+    const contextTerms = useContext ? extractContextTerms(target) : []
     return {
-      language, cleanup: cleanup && this.cleanupAvailable,
+      language, cleanup: cleanup && this.cleanupAvailable, cleanup_level: cleanupLevel,
       vocabulary: this.personal.vocabulary.map(({ word, alias }) => ({ word, alias })),
+      context_terms: contextTerms,
       snippets: this.personal.snippets.map(({ trigger, content }) => ({ trigger, content })),
       task: this.translating ? 'translate' : 'transcribe',
       memory: this.practicing ? 'off' : memoryMode, smart_formatting: smartFormatting, writing_style: style,
@@ -678,7 +742,7 @@ export class Coordinator extends EventEmitter {
       context: useContext && target?.editable && !target.secure ? target.before.slice(-500) : '',
       selection: this.live.editing && target ? target.selected.slice(0, 6000) : '',
       app_kind: kind,
-      // Only for "hey, make that shorter"; never saved.
+      // Only for "hey dictait, make that shorter"; never saved.
       previous_output: this.practicing ? '' : last.slice(0, 6000)
     }
   }
@@ -815,6 +879,7 @@ export class Coordinator extends EventEmitter {
         this.clearWatchdog()
         this.requestID = null
         const text = typeof event.text === 'string' ? event.text : ''
+        const raw = typeof event.raw === 'string' ? event.raw : ''
         const edit = event.mode === 'edit'
         const warning = typeof event.warning === 'string' ? event.warning : ''
         // A piece that failed left a gap in the text: keep the audio so the whole dictation can be retried.
@@ -832,7 +897,7 @@ export class Coordinator extends EventEmitter {
         if (detected !== this.stored.detectedLanguage) this.store({ detectedLanguage: detected })
         const total = Number(event.total_ms ?? 0) / 1000, stt = Number(event.stt_ms ?? 0) / 1000
         this.update({
-          transcript: text, detectedLanguage: detected, history: this.historyAfter(text),
+          transcript: text, rawTranscript: raw, detectedLanguage: detected, history: this.historyAfter(text, raw),
           timing: `${total.toFixed(2)} s total · ${stt.toFixed(2)} s transcription`,
           notice: warning
         })
@@ -896,9 +961,9 @@ export class Coordinator extends EventEmitter {
 
   // MARK: Delivery
 
-  private historyAfter(text: string): HistoryEntry[] {
+  private historyAfter(text: string, raw = ''): HistoryEntry[] {
     if (!text.trim()) return this.state.history
-    return [{ text, at: Date.now(), app: this.target?.appName ?? '' }, ...this.state.history].slice(0, 10)
+    return [{ text, ...(raw && raw.trim() !== text.trim() ? { raw } : {}), at: Date.now(), app: this.target?.appName ?? '' }, ...this.state.history].slice(0, 10)
   }
 
   async copyText(text = this.state.transcript): Promise<void> {
@@ -997,7 +1062,30 @@ export class Coordinator extends EventEmitter {
     this.onToggleRequested()
   }
 
-  /** "Hey, undo that" or the undo shortcut: removes Dictait's last paste while it is still there, untouched. */
+  /** Replace the last paste with its uncleaned raw transcript (or paste/copy raw if focus moved). */
+  async useRawLast(): Promise<void> {
+    if (this.state.phase !== 'ready') return
+    const raw = (this.state.history[0]?.raw ?? this.state.rawTranscript ?? '').trim()
+    if (!raw) { shell.beep(); return }
+    const last = this.lastPasted
+    if (last && this.stored.autoPaste && systemPreferences.isTrustedAccessibilityClient(false)) {
+      const leading = last.text.slice(0, last.text.length - last.text.trimStart().length)
+      const replacement = leading + raw
+      const outcome = await this.helper.replaceLast(last.text, replacement)
+      if (outcome === 'replaced') {
+        this.lastPasted = { text: replacement, at: Date.now() }
+        this.update({ transcript: replacement })
+        this.setPhase('ready', 'Replaced with your original uncleaned words.')
+        this.onToggleRequested()
+        return
+      }
+    }
+    const outcome = await this.deliver(raw, true)
+    this.setPhase('ready', outcome === 'pasted' ? 'Pasted your original uncleaned words.' : 'Copied your original uncleaned words. Press Command–V to paste.')
+    this.onToggleRequested()
+  }
+
+  /** "Hey Dictait, undo that" or the undo shortcut: removes Dictait's last paste while it is still there, untouched. */
   async undoLast(fromShortcut = false): Promise<void> {
     if (fromShortcut && this.state.phase !== 'ready') { shell.beep(); return }
     const delivery = ++this.deliveryToken
@@ -1182,7 +1270,8 @@ export class Coordinator extends EventEmitter {
 
   setSettings(patch: Partial<Settings>): void {
     const reload = (patch.backend !== undefined && patch.backend !== this.stored.backend) ||
-      (patch.cleanup !== undefined && patch.cleanup !== this.stored.cleanup)
+      (patch.cleanup !== undefined && patch.cleanup !== this.stored.cleanup) ||
+      (patch.cleanupModel !== undefined && patch.cleanupModel !== this.stored.cleanupModel)
     if (patch.writingStyle !== undefined) patch.writingStyle = patch.writingStyle.slice(0, 300)
     if (patch.tones) patch.tones = { ...this.stored.tones, ...patch.tones }
     if (patch.backend === 'parakeet' && this.stored.language === 'hi') patch.language = 'auto'
@@ -1382,13 +1471,20 @@ function triggerKey(trigger: string): string {
   return (trigger.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []).join(' ')
 }
 
+const COMMON_CORRECTION_STOPWORDS = new Set([
+  'the', 'and', 'for', 'that', 'this', 'with', 'from', 'into', 'are', 'was', 'were', 'have', 'has', 'had',
+  'not', 'but', 'you', 'your', 'our', 'they', 'their', 'she', 'her', 'him', 'his', 'its', 'who', 'what',
+  'when', 'where', 'why', 'how', 'can', 'could', 'will', 'would', 'should', 'all', 'any', 'some', 'just',
+  'very', 'too', 'also', 'then', 'than', 'about', 'like', 'well', 'now', 'out', 'use', 'get', 'got', 'make'
+])
+
 /**
- * Word pairs a correction changed where the new word looks like a name or term,
- * e.g. ("queen", "Qwen") from "ask queen" → "ask Qwen".
+ * Word pairs a correction changed where the new word looks like a name or technical term,
+ * e.g. ("queen", "Qwen") or ("cube control", "kubectl").
  */
 export function changedWords(original: string, corrected: string): [string, string][] {
-  const a = original.match(/[\p{L}\p{N}][\p{L}\p{N}'’.-]*/gu) ?? []
-  const b = corrected.match(/[\p{L}\p{N}][\p{L}\p{N}'’.-]*/gu) ?? []
+  const a = original.match(/[\p{L}\p{N}][\p{L}\p{N}'’._-]*/gu) ?? []
+  const b = corrected.match(/[\p{L}\p{N}][\p{L}\p{N}'’._-]*/gu) ?? []
   // Longest common subsequence, then pair up the single-word replacements between matches.
   const table = Array.from({ length: a.length + 1 }, () => new Array<number>(b.length + 1).fill(0))
   for (let i = a.length - 1; i >= 0; i--) {
@@ -1399,7 +1495,11 @@ export function changedWords(original: string, corrected: string): [string, stri
   const pairs: [string, string][] = []
   let i = 0, j = 0, gapA: string[] = [], gapB: string[] = []
   const flush = () => {
-    if (gapB.length === 1 && gapA.length >= 1 && gapA.length <= 3 && /[A-Z0-9]/.test(gapB[0])) pairs.push([gapA.join(' '), gapB[0].replace(/[.]$/, '')])
+    if (gapB.length === 1 && gapA.length >= 1 && gapA.length <= 3) {
+      const target = gapB[0].replace(/[.]$/, '')
+      const looksLikeTerm = /[A-Z0-9._-]/.test(target) || (target.length >= 4 && !COMMON_CORRECTION_STOPWORDS.has(target.toLowerCase()))
+      if (looksLikeTerm) pairs.push([gapA.join(' '), target])
+    }
     gapA = []; gapB = []
   }
   while (i < a.length && j < b.length) {

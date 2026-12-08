@@ -180,10 +180,12 @@ export class RecordingHUD implements RecorderBridge {
         if (/^(Nothing to undo|Your last dictation (was edited|isn’t)|Couldn’t remove your last)/.test(message)) {
           return { kind: 'info', title: 'Nothing removed', detail: message.replace(/^Nothing to undo\.\s*/, '') }
         }
-        if (/^(Pasted[., ]|Replaced\.|Updated your last dictation\.)/.test(message)) {
+        if (/^(Pasted[., ]|Replaced[., ]|Updated your last dictation\.)/.test(message)) {
           const app = this.model.live.deliveredTo?.appName
+          const notice = this.model.state.notice?.trim()
+          const detail = notice && notice.length <= 90 ? notice : `${pasteLast} pastes your last dictation again`
           return { kind: 'done', title: app ? `${message.startsWith('Replaced') || message.startsWith('Updated') ? 'Rewritten in' : 'Pasted into'} ${app}` : 'Paste sent',
-            detail: `${pasteLast} pastes your last dictation again` }
+            detail }
         }
         if (message.startsWith('Selection unchanged')) return { kind: 'empty', title: 'Selection unchanged', detail: message.replace(/^Selection unchanged\.?\s*/, '') || 'Try the instruction again' }
         if (message.startsWith('Copied') || message.includes('new version is on the clipboard')) return {

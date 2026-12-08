@@ -1,13 +1,14 @@
 const RATE = 16_000
 /**
- * Speech is handed over in pieces cut at natural pauses, so words appear while you talk and
- * only the last few seconds remain when you stop. The longer a piece runs, the shorter the
- * pause that ends it; no piece runs past the limit.
+ * Keep normal dictations (<12 s) completely whole so Whisper/Parakeet gets full sentence prosody
+ * and context. Longer dictations cut only at genuine sentence pauses, staying under Whisper's 30 s window.
  */
-const CUTS: [seconds: number, pause: number][] = [[3, 0.45], [8, 0.25], [14, 0.12]]
-const PIECE_LIMIT_SECONDS = 25
+const CUTS: [seconds: number, pause: number][] = [[12, 0.85], [20, 0.55]]
+const PIECE_LIMIT_SECONDS = 28
 /** Keep up to 0.4 s of silent pre-roll so the start of the next word is never clipped. */
 const PREROLL_SECONDS = 0.4
+/** Retain up to 0.25 s of trailing quiet buffer into the next piece so quiet onsets aren't clipped. */
+const CUT_PREROLL_SECONDS = 0.25
 /** Minimum voiced audio before cutting a piece so pure-silence gaps never hit Whisper. */
 const MIN_VOICED_SECONDS = 0.2
 
@@ -117,7 +118,20 @@ export class Recorder {
     }
     if (seconds >= PIECE_LIMIT_SECONDS || CUTS.some(([after, needed]) => seconds >= after && pause >= needed)) {
       const audio = voiced >= MIN_VOICED_SECONDS ? toWAV(this.chunks, rate) : null
-      this.chunks = []; this.pieceSamples = 0; this.quietSamples = 0; this.voicedSamples = 0
+      // Preserve a short silent lead-in when cutting at a pause so soft next-word onsets aren't clipped.
+      const keepQuiet = Math.min(this.quietSamples, Math.round(rate * CUT_PREROLL_SECONDS))
+      const preroll: Float32Array[] = []
+      let prerollSamples = 0
+      if (keepQuiet > 0) {
+        for (let i = this.chunks.length - 1; i >= 0 && prerollSamples < keepQuiet; i--) {
+          preroll.unshift(this.chunks[i])
+          prerollSamples += this.chunks[i].length
+        }
+      }
+      this.chunks = preroll
+      this.pieceSamples = prerollSamples
+      this.quietSamples = prerollSamples
+      this.voicedSamples = 0
       if (audio) this.onPiece(audio, this.pieces++)
     }
   }
@@ -181,7 +195,7 @@ function toWAV(chunks: Float32Array[], rate: number): ArrayBuffer | null {
   return encodeWAV(rate === RATE ? samples : resample(samples, rate, RATE), RATE)
 }
 
-/** Box-filtered decimation when downsampling, linear interpolation when upsampling (e.g. 8 kHz Bluetooth HFP). */
+/** Hann-windowed sinc anti-aliasing filter when downsampling; linear interpolation when upsampling (e.g. 8 kHz Bluetooth HFP). */
 export function resample(input: Float32Array, from: number, to: number): Float32Array {
   if (input.length === 0 || from <= 0 || to <= 0) return new Float32Array(0)
   if (from === to) return input
@@ -199,12 +213,25 @@ export function resample(input: Float32Array, from: number, to: number): Float32
     }
     return output
   }
+  const cutoff = 0.9 / ratio
+  const radius = Math.max(4, Math.min(16, Math.ceil(3 * ratio)))
+  const last = input.length - 1
   for (let i = 0; i < output.length; i++) {
-    const start = Math.floor(i * ratio)
-    const end = Math.min(input.length, Math.max(start + 1, Math.floor((i + 1) * ratio)))
+    const center = i * ratio
+    const start = Math.max(0, Math.floor(center) - radius)
+    const end = Math.min(last, Math.ceil(center) + radius)
     let sum = 0
-    for (let j = start; j < end; j++) sum += input[j]
-    output[i] = sum / (end - start)
+    let weightSum = 0
+    for (let j = start; j <= end; j++) {
+      const dx = j - center
+      const u = Math.PI * cutoff * dx
+      const sinc = Math.abs(u) < 1e-6 ? 1 : Math.sin(u) / u
+      const win = 0.5 * (1 + Math.cos((Math.PI * dx) / (radius + 1)))
+      const w = sinc * win
+      sum += input[j] * w
+      weightSum += w
+    }
+    output[i] = weightSum > 0 ? sum / weightSum : input[Math.min(last, Math.round(center))]
   }
   return output
 }

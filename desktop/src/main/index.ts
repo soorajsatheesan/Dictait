@@ -191,7 +191,9 @@ function sanitize(patch: Partial<Settings>): Partial<Settings> {
   }
   const oneOf = (...values: string[]) => (value: unknown) => values.includes(value as string)
   const flag = (value: unknown) => typeof value === 'boolean'
-  pick('backend', oneOf('whisper', 'parakeet'))
+  pick('backend', oneOf('whisper', 'whisper-large', 'parakeet'))
+  pick('cleanupLevel', oneOf('light', 'balanced', 'polish'))
+  pick('cleanupModel', oneOf('fast', 'accurate'))
   pick('language', oneOf('auto', 'en', 'hi'))
   pick('memoryMode', oneOf('notes', 'terms', 'off'))
   pick('appearance', oneOf('system', 'light', 'dark'))

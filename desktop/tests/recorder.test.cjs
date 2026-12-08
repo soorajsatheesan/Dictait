@@ -74,3 +74,29 @@ test('resample upsamples 8 kHz audio smoothly without zero-stuffing', () => {
     assert.ok(out[i] >= 0.19 && out[i] <= 0.81, `unexpected sample ${out[i]} at ${i}`)
   }
 })
+
+test('normal dictations under 12 seconds stay whole across natural breathing pauses', async () => {
+  const f = fixture()
+  let pieces = 0
+  f.recorder.onPiece = () => { pieces++ }
+  await f.recorder.start()
+  // 4 s speech + 0.6 s natural pause + 4 s speech = 8.6 s total: must NOT split mid-sentence.
+  f.message()({ data: { samples: new Float32Array(64000), rms: 0.1 } })
+  f.message()({ data: { samples: new Float32Array(9600), rms: 0.001 } })
+  f.message()({ data: { samples: new Float32Array(64000), rms: 0.1 } })
+  assert.equal(pieces, 0)
+  const stopped = await f.recorder.stop()
+  assert.equal(stopped.pieces, 0)
+  assert.ok(stopped.audio && stopped.audio.byteLength > 44)
+})
+
+test('resample downsamples 48 kHz audio cleanly to 16 kHz without distortion', () => {
+  const module = { exports: {} }
+  vm.runInNewContext(code, { module, exports: module.exports })
+  const input = new Float32Array(480).fill(0.5)
+  const out = module.exports.resample(input, 48000, 16000)
+  assert.equal(out.length, 160)
+  for (let i = 0; i < out.length; i++) {
+    assert.ok(Math.abs(out[i] - 0.5) < 0.01, `unexpected DC gain ${out[i]} at ${i}`)
+  }
+})

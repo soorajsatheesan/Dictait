@@ -135,7 +135,7 @@ class WorkerTests(unittest.TestCase):
             "mlx_lm.sample_utils": SimpleNamespace(make_sampler=Mock()),
         }
         with patch.dict(sys.modules, modules):
-            self.assertEqual(engine.clean("Number these. Call Maya. Send the deck."),
+            self.assertEqual(engine.clean("Hey Dictait, number these. Call Maya. Send the deck."),
                              ("1. Call Maya.\n2. Send the deck.", None))
 
     def test_reviewed_correction_keeps_changes_beyond_the_first_240_characters(self):
@@ -216,26 +216,34 @@ class WorkerTests(unittest.TestCase):
         self.assertFalse(worker.valid_edit("hello", "<think>edit</think>Hello."))
         self.assertTrue(worker.valid_edit("i has 12 apples", "I have 12 apples."))
 
-    def test_writing_commands_route_only_at_boundaries(self):
-        self.assertEqual(worker.writing_intent("Summarize this: We need a local app with notes."), ("summary", "We need a local app with notes."))
-        self.assertEqual(worker.writing_intent("We need notes and a graph. Make this into bullet points."), ("bullets", "We need notes and a graph"))
-        self.assertEqual(worker.writing_intent("We ship once it is signed, make this into bullet points."), ("bullets", "We ship once it is signed"))
-        self.assertEqual(worker.writing_intent("In bullet points: plan, build, ship."), ("bullets", "plan, build, ship."))
-        self.assertEqual(worker.writing_intent("We plan, then we build. Make this a list."), ("bullets", "We plan, then we build"))
-        self.assertEqual(worker.writing_intent("Open the app. Click record. Number these."), ("numbered", "Open the app. Click record"))
-        self.assertEqual(worker.writing_intent("Make this shorter: the meeting moved to Friday because Maya is away."), ("concise", "the meeting moved to Friday because Maya is away."))
-        self.assertEqual(worker.writing_intent("Thanks for the update. Make it more formal."), ("formal", "Thanks for the update"))
-        self.assertEqual(worker.writing_intent("Could you split this up into paragraphs? The release is ready."),
+    def test_writing_commands_require_wake_word_and_never_hijack_ordinary_speech(self):
+        self.assertEqual(worker.writing_intent("Hey Dictait, summarize this: We need a local app with notes."), ("summary", "We need a local app with notes."))
+        self.assertEqual(worker.writing_intent("We need notes and a graph. Hey Dictait, make this into bullet points."), ("bullets", "We need notes and a graph"))
+        self.assertEqual(worker.writing_intent("We ship once it is signed, hey Dictait, make this into bullet points."), ("bullets", "We ship once it is signed"))
+        self.assertEqual(worker.writing_intent("Dictait, in bullet points: plan, build, ship."), ("bullets", "plan, build, ship."))
+        self.assertEqual(worker.writing_intent("We plan, then we build. Hey Dictait, make this a list."), ("bullets", "We plan, then we build"))
+        self.assertEqual(worker.writing_intent("Open the app. Click record. Hey Dictait, number these."), ("numbered", "Open the app. Click record"))
+        self.assertEqual(worker.writing_intent("Dictait, make this shorter: the meeting moved to Friday because Maya is away."), ("concise", "the meeting moved to Friday because Maya is away."))
+        self.assertEqual(worker.writing_intent("Thanks for the update. Hey Dictait, make it more formal."), ("formal", "Thanks for the update"))
+        self.assertEqual(worker.writing_intent("Hey Dictait, could you split this up into paragraphs? The release is ready."),
                          ("paragraphs", "The release is ready."))
-        self.assertEqual(worker.writing_intent("The release is ready. Could you convert this into an email?"),
+        self.assertEqual(worker.writing_intent("The release is ready. Hey Dictait, could you convert this into an email?"),
                          ("email", "The release is ready"))
-        self.assertEqual(worker.writing_intent("We need a list of names for the party."), ("cleanup", "We need a list of names for the party."))
-        self.assertEqual(worker.writing_intent("Understand and summarize this. Make it into points. We need notes and a graph."), ("summary_bullets", "We need notes and a graph."))
-        literal = 'I told Maya to summarize this report.'
-        self.assertEqual(worker.writing_intent(literal), ("cleanup", literal))
-        quoted = '"Summarize this" is the phrase he used.'
-        self.assertEqual(worker.writing_intent(quoted), ("cleanup", quoted))
-        self.assertEqual(worker.writing_intent("Make this into points: keep it local", False), ("cleanup", "Make this into points: keep it local"))
+        self.assertEqual(worker.writing_intent("Hey Dictait, understand and summarize this. Hey Dictait, make it into points. We need notes and a graph."),
+                         ("summary_bullets", "We need notes and a graph."))
+        # Ordinary prompts to AI assistants or coworkers must NEVER be swallowed as Dictait commands.
+        for ordinary in [
+            "We need a list of names for the party.",
+            "The sidebar text is overflowing. Make it shorter.",
+            "Look at the user feedback. Summarize this.",
+            "The onboarding copy feels stiff. Make it more casual.",
+            "Read the diff carefully. Put it in bullet points.",
+            'I told Maya to summarize this report.',
+            '"Summarize this" is the phrase he used.',
+        ]:
+            self.assertEqual(worker.writing_intent(ordinary), ("cleanup", ordinary), ordinary)
+        self.assertEqual(worker.writing_intent("Hey Dictait, make this into points: keep it local", False),
+                         ("cleanup", "Hey Dictait, make this into points: keep it local"))
 
     def test_summary_and_numbering_have_appropriate_edit_guards(self):
         raw = "We are building a local desktop application with a graph and searchable notes. " * 3
@@ -283,13 +291,13 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(engine.prompts, ["", "", ""])
 
     def test_long_dictations_are_tidied_in_stretches(self):
-        stretch = " ".join(["word"] * 80) + "."
+        stretch = " ".join(["word"] * 120) + "."
         engine = ChunkEngine([stretch, stretch, stretch, "the end."])
         with tempfile.TemporaryDirectory() as directory:
             events = run_session(engine, directory, 4)
         paragraphs = events[-1]["text"].split("\n\n")
         self.assertEqual(len(paragraphs), 2)
-        self.assertEqual(len(paragraphs[0].split()), 160)
+        self.assertEqual(len(paragraphs[0].split()), 240)
         self.assertTrue(paragraphs[1].endswith("the end."))
 
     def test_scratch_that_reaches_back_across_pieces(self):
@@ -395,21 +403,27 @@ class WorkerTests(unittest.TestCase):
         raw = "Who climbed Everest first? Who climbed Everest second? Who climbed Everest third?"
         self.assertFalse(worker.valid_edit(raw, "- Who climbed Everest first?", "bullets"))
         self.assertTrue(worker.valid_edit(raw, "- Who climbed Everest first?\n- Who climbed Everest second?\n- Who climbed Everest third?", "bullets"))
-        self.assertEqual(worker.writing_intent("Okay, in bullet points. One. Two."), ("bullets", "One. Two."))
+        self.assertEqual(worker.writing_intent("Okay, hey Dictait, in bullet points. One. Two."), ("bullets", "One. Two."))
         spoken = "Number 1, who climbed first? Second, who climbed next? 3. Who climbed last?"
         self.assertEqual(worker.list_items(spoken), ["Who climbed first?", "Who climbed next?", "Who climbed last?"])
         self.assertTrue(worker.valid_edit(spoken, "- Who climbed first?\n- Who climbed next?\n- Who climbed last?", "bullets"))
         self.assertFalse(worker.valid_edit("Order 3 boxes. Pay 40 dollars.", "- Order boxes.\n- Pay dollars.", "bullets"))
 
-    def test_restated_words_replace_only_what_they_correct(self):
+    def test_restated_words_replace_only_when_explicitly_signaled(self):
         fix = worker.resolve_restatements
-        self.assertEqual(fix("Check if they are under GitHub's permission. Permitted. Then ship."), "Check if they are under GitHub's permitted. Then ship.")
-        self.assertEqual(fix("Send the deck to the finance team. Marketing team. Keep it short."), "Send the deck to the marketing team. Keep it short.")
+        self.assertEqual(fix("Check if they are under GitHub's permission. No, permitted. Then ship."), "Check if they are under GitHub's permitted. Then ship.")
+        self.assertEqual(fix("Send the deck to the finance team. Actually, marketing team. Keep it short."), "Send the deck to the marketing team. Keep it short.")
         self.assertEqual(fix("The build uses the electron framework. Electron app, I mean."), "The build uses the electron app.")
-        self.assertEqual(fix("We met Truffair yesterday. Truffaire."), "We met Truffaire yesterday.")
-        # Replies and new sentences are not corrections.
-        for text in ["That was great. Thanks. See you soon.", "Ship it on Monday. Okay. Tuesday works too.", "Call me. Now."]:
-            self.assertEqual(fix(text), text)
+        self.assertEqual(fix("We met Truffair yesterday. Sorry, Truffaire."), "We met Truffaire yesterday.")
+        # Unmarked short follow-up sentences must NEVER be spliced into the previous sentence.
+        for text in [
+            "Look at the error message. Error happens.",
+            "Check the config file. Config broken.",
+            "That was great. Thanks. See you soon.",
+            "Ship it on Monday. Okay. Tuesday works too.",
+            "Call me. Now.",
+        ]:
+            self.assertEqual(fix(text), text, text)
 
     def test_voice_commands_stand_alone_only(self):
         self.assertEqual(worker.apply_voice_commands("Keep this. Drop this! Scratch that."), "Keep this.")
@@ -479,24 +493,34 @@ class HeyInstructionTests(unittest.TestCase):
             return json.loads(output.getvalue().splitlines()[-1])
 
     def test_instruction_applies_to_what_was_said_before_it(self):
-        segments = worker.split_directives("The login breaks on refresh. The token isn't stored. Hey, make bullet points of that. "
+        segments = worker.split_directives("The login breaks on refresh. The token isn't stored. Hey Dictait, make bullet points of that. "
                                            "Also the settings page is slow.")
         self.assertEqual(segments, [["The login breaks on refresh. The token isn't stored.", ["make bullet points of that"]],
                                     ["Also the settings page is slow.", []]])
 
     def test_instruction_at_the_start_applies_to_what_follows(self):
-        self.assertEqual(worker.split_directives("Hey, make this a numbered list. Buy milk. Call mom."),
+        self.assertEqual(worker.split_directives("Hey Dictait, make this a numbered list. Buy milk. Call mom."),
                          [["Buy milk. Call mom.", ["make this a numbered list"]]])
 
     def test_ordinary_hey_stays_text(self):
-        for said in ["Hey Sarah, can you send me the deck?", "Hey, make sure you bring the docs.", "Hey there, how are you?",
-                     "Hey, fix it tomorrow please.", "Hey, put it on the list. Thanks!", "They make it short."]:
+        for said in [
+            "Hey Sarah, can you send me the deck?",
+            "Hey, make sure you bring the docs.",
+            "Hey there, how are you?",
+            "Hey, fix it tomorrow please.",
+            "Hey, put it on the list. Thanks!",
+            "Hey, keep it brief on the call.",
+            "Hey, write an email to Sarah about the launch.",
+            "Hey, make the button shorter.",
+            "Hey, can you summarize that?",
+            "They make it short.",
+        ]:
             self.assertEqual(worker.split_directives(said), [[said, []]], said)
 
     def test_scopes_reach_back_to_the_last_sentence_or_everything(self):
-        self.assertEqual(worker.split_directives("First thing. Second thing. Hey, put the last sentence in a table."),
+        self.assertEqual(worker.split_directives("First thing. Second thing. Hey Dictait, put the last sentence in a table."),
                          [["First thing.", []], ["Second thing.", ["put the last sentence in a table"]]])
-        self.assertEqual(worker.split_directives("One. Hey, bullet that. Two. Hey, summarize everything."),
+        self.assertEqual(worker.split_directives("One. Hey Dictait, bullet that. Two. Hey Dictait, summarize everything."),
                          [["One.\n\nTwo.", ["bullet that", "summarize everything"]]])
 
     def test_instructions_map_to_tuned_intents(self):
@@ -508,71 +532,76 @@ class HeyInstructionTests(unittest.TestCase):
         self.assertEqual(worker.directive_intent(["make it shorter and more formal"]), "custom")
 
     def test_instruction_is_followed_and_never_typed(self):
-        engine = NoteTaker("I need to meet Maya on Tuesday. Hey, keep it quick. Also bring the deck.")
+        engine = NoteTaker("I need to meet Maya on Tuesday. Hey Dictait, keep it quick. Also bring the deck.")
         event = self.run_request(engine)
         self.assertEqual(engine.cleaned, [("I need to meet Maya on Tuesday.", "cleanup"), ("Also bring the deck.", "cleanup")])
         self.assertEqual(engine.edits, [("[cleanup] I need to meet Maya on Tuesday.", worker.SHORTER)])
         self.assertEqual(event["text"], "[CLEANUP] I NEED TO MEET MAYA ON TUESDAY. [cleanup] Also bring the deck.")
         self.assertEqual(event["instructions"], 1)
-        self.assertNotIn("hey", event["text"].lower())
+        self.assertNotIn("dictait", event["text"].lower())
 
     def test_tuned_instruction_uses_its_cleanup_prompt(self):
-        engine = NoteTaker("Open the app. Click record. Hey, number these.")
+        engine = NoteTaker("Open the app. Click record. Hey Dictait, number these.")
         self.assertEqual(self.run_request(engine)["text"], "[numbered] Open the app. Click record.")
         self.assertEqual(engine.edits, [])
 
     def test_unusual_instruction_goes_to_the_editor(self):
-        engine = NoteTaker("Rent is 900, food is 300. Hey, put this in a table.")
+        engine = NoteTaker("Rent is 900, food is 300. Hey Dictait, put this in a table.")
         event = self.run_request(engine)
         self.assertEqual(engine.edits, [("[cleanup] Rent is 900, food is 300.", "put this in a table")])
         self.assertEqual(event["text"], "[CLEANUP] RENT IS 900, FOOD IS 300.")
 
     def test_without_cleanup_instructions_are_still_not_typed(self):
-        engine = NoteTaker("Buy milk. Call mom. Hey, bullet points.", llm=False)
+        engine = NoteTaker("Buy milk. Call mom. Hey Dictait, bullet points.", llm=False)
         event = self.run_request(engine, cleanup=False)
         self.assertEqual(event["text"], "- Buy milk.\n- Call mom.")
 
     def test_lists_start_their_own_paragraph(self):
-        engine = NoteTaker("We ship Friday. Hey, bullet that. Then we rest.")
+        engine = NoteTaker("We ship Friday. Hey Dictait, bullet that. Then we rest.")
         engine.clean = lambda text, budget=2.5, smart=None, intent=None: ("- " + text if intent == "bullets" else text, None)
         self.assertEqual(self.run_request(engine)["text"], "- We ship Friday.\n\nThen we rest.")
 
     def test_natural_points_command_preserves_each_spoken_item(self):
-        engine = NoteTaker("Points, make this points, one. Make it more accurate, two, make it faster, three. Make it more intuitive.", llm=False)
+        engine = NoteTaker("Hey Dictait, make this points, one. Make it more accurate, two, make it faster, three. Make it more intuitive.", llm=False)
         result = self.run_request(engine, cleanup=False)
         self.assertEqual(result["text"], "- Make it more accurate\n- Make it faster\n- Make it more intuitive.")
 
     def test_points_command_inside_dictation_keeps_surrounding_prose(self):
-        engine = NoteTaker("We need two changes. Make this points, first fix spelling. Second check number 3.5. "
+        engine = NoteTaker("We need two changes. Hey Dictait, make this points, first fix spelling. Second check number 3.5. "
                            "New paragraph. The deadline is Friday.", llm=False)
         result = self.run_request(engine, cleanup=False)
         self.assertEqual(result["text"], "We need two changes.\n\n- Fix spelling.\n- Check number 3.5.\n\nThe deadline is Friday.")
 
     def test_hey_points_with_spoken_items_is_not_a_previous_dictation_edit(self):
-        engine = NoteTaker("Hey, make this points, one, check the logs, two, restart the app.", llm=False)
+        engine = NoteTaker("Hey Dictait, make this points, one, check the logs, two, restart the app.", llm=False)
         result = self.run_request(engine, cleanup=False, previous_output="Earlier text.")
         self.assertEqual(result["text"], "- Check the logs\n- Restart the app.")
         self.assertEqual(engine.edits, [])
 
-    def test_spoken_numbers_create_a_numbered_list_when_formatting_is_on(self):
-        raw = "One. Call Maya. Two, send the file."
-        self.assertEqual(self.run_request(NoteTaker(raw), cleanup=False, context="After this")["text"],
+    def test_spoken_numbers_stay_prose_without_explicit_list_command(self):
+        raw = "First, check the logs. Second, restart the app."
+        self.assertEqual(self.run_request(NoteTaker(raw), cleanup=False)["text"], raw)
+        ordered = "One. Call Maya. Two, send the file."
+        self.assertEqual(self.run_request(NoteTaker(ordered), cleanup=False)["text"], ordered)
+        # Explicit wake-word list command creates a list and starts on a new line after text.
+        explicit = "Hey Dictait, number these. One. Call Maya. Two, send the file."
+        self.assertEqual(self.run_request(NoteTaker(explicit), cleanup=False, context="After this")["text"],
                          "\n1. Call Maya.\n2. Send the file.")
-        self.assertEqual(self.run_request(NoteTaker(raw), cleanup=False, context="After this\n")["text"],
+        self.assertEqual(self.run_request(NoteTaker(explicit), cleanup=False, context="After this\n")["text"],
                          "1. Call Maya.\n2. Send the file.")
-        self.assertEqual(self.run_request(NoteTaker(raw), cleanup=False, smart_formatting=False)["text"], raw)
+        self.assertEqual(self.run_request(NoteTaker(explicit), cleanup=False, smart_formatting=False)["text"], explicit)
 
     def test_polite_list_questions_work_at_either_end_without_cleanup(self):
         for raw, expected in [
-            ("Can you make this points? One, call Maya. Two, send the deck.", "- Call Maya.\n- Send the deck."),
-            ("Call Maya. Send the deck. Could you number these?", "1. Call Maya.\n2. Send the deck"),
-            ("Could you make this a numbered list? Call Dr. Maya; check version 3.5; send the deck.",
+            ("Hey Dictait, can you make this points? One, call Maya. Two, send the deck.", "- Call Maya.\n- Send the deck."),
+            ("Call Maya. Send the deck. Hey Dictait, could you number these?", "1. Call Maya.\n2. Send the deck."),
+            ("Hey Dictait, could you make this a numbered list? Call Dr. Maya; check version 3.5; send the deck.",
              "1. Call Dr. Maya\n2. Check version 3.5\n3. Send the deck."),
-            ("Make this numbered points. One, call Maya. Two, send the deck.", "1. Call Maya.\n2. Send the deck."),
-            ("Bullet points. Call Maya. Send the deck.", "- Call Maya.\n- Send the deck."),
-            ("Numbered list. Call Maya. Send the deck.", "1. Call Maya.\n2. Send the deck."),
-            ("Could you make this a numbered list? Call Maya, send the deck.", "1. Call Maya\n2. Send the deck."),
-            ("Make this numbered points. Call Maya, if she's free.", "1. Call Maya, if she's free."),
+            ("Dictait, make this numbered points. One, call Maya. Two, send the deck.", "1. Call Maya.\n2. Send the deck."),
+            ("Hey Dictait, bullet points. Call Maya. Send the deck.", "- Call Maya.\n- Send the deck."),
+            ("Hey Dictait, numbered list. Call Maya. Send the deck.", "1. Call Maya.\n2. Send the deck."),
+            ("Hey Dictait, could you make this a numbered list? Call Maya, send the deck.", "1. Call Maya\n2. Send the deck."),
+            ("Dictait, make this numbered points. Call Maya, if she's free.", "1. Call Maya, if she's free."),
         ]:
             with self.subTest(raw=raw):
                 self.assertEqual(self.run_request(NoteTaker(raw, llm=False), cleanup=False)["text"], expected)
@@ -589,7 +618,7 @@ class HeyInstructionTests(unittest.TestCase):
         self.assertFalse(worker.valid_edit("Call Maya.\n\nSend the deck.", "Call Maya. Send the deck."))
 
     def test_points_shorthand_does_not_repeat_duplicate_numbered_lines(self):
-        raw = "Points. 1. Make it accurate. 2. Make it faster. 3. Make it clearer. 3. Make it clearer."
+        raw = "Dictait, points. 1. Make it accurate. 2. Make it faster. 3. Make it clearer. 3. Make it clearer."
         self.assertEqual(self.run_request(NoteTaker(raw), cleanup=False)["text"],
                          "- Make it accurate.\n- Make it faster.\n- Make it clearer.")
 
@@ -601,32 +630,34 @@ class HeyInstructionTests(unittest.TestCase):
                     "Numbered lists help me stay organized.",
                     "The update is 1.2. The next one is 2.3."):
             self.assertIsNone(worker.format_spoken_list(raw))
-        self.assertEqual(worker.format_spoken_list("Make this points: Number 1, get in at 3.5. Point two, check 2 inputs."),
+        self.assertEqual(worker.format_spoken_list("Hey Dictait, make this points: Number 1, get in at 3.5. Point two, check 2 inputs."),
                          "- Get in at 3.5.\n- Check 2 inputs.")
 
     def test_follow_up_rewrites_the_last_paste(self):
-        engine = NoteTaker("Hey, make that shorter.")
+        engine = NoteTaker("Hey Dictait, make that shorter.")
         event = self.run_request(engine, previous_output=" we will meet maya on tuesday at the office")
         self.assertEqual(event["mode"], "followup")
         self.assertEqual(engine.edits, [("we will meet maya on tuesday at the office", "make that shorter")])
         self.assertEqual(event["text"], " WE WILL MEET MAYA ON TUESDAY AT THE OFFICE")
 
     def test_follow_up_with_nothing_recent_types_nothing(self):
-        event = self.run_request(NoteTaker("Hey, make that shorter."))
+        event = self.run_request(NoteTaker("Hey Dictait, make that shorter."))
         self.assertEqual((event["mode"], event["text"]), ("followup", ""))
 
-    def test_follow_ups_need_a_clear_reference(self):
-        self.assertEqual(worker.followup_instruction("Hey, add a line about the deadline to that."), "add a line about the deadline to that")
+    def test_follow_ups_need_wake_word_and_clear_reference(self):
+        self.assertEqual(worker.followup_instruction("Hey Dictait, add a line about the deadline to that."), "add a line about the deadline to that")
         self.assertEqual(worker.followup_instruction("Hey Dictait, turn it into bullets."), "turn it into bullets")
-        self.assertIsNone(worker.followup_instruction("Hey, add me to the channel."))
-        self.assertIsNone(worker.followup_instruction("Hey, can you send that file?"))
+        self.assertIsNone(worker.followup_instruction("Hey, add a line about the deadline to that."))
+        self.assertIsNone(worker.followup_instruction("Hey, can you summarize that?"))
+        self.assertIsNone(worker.followup_instruction("Hey Dictait, add me to the channel."))
+        self.assertIsNone(worker.followup_instruction("Hey Dictait, can you send that file?"))
 
     def test_smart_formatting_off_types_hey_as_said(self):
-        engine = NoteTaker("Hey, make that shorter.")
+        engine = NoteTaker("Hey Dictait, make that shorter.")
         engine.smart_formatting = False
         event = self.run_request(engine, smart_formatting=False, previous_output="text")
         self.assertNotIn("mode", event)
-        self.assertEqual(engine.cleaned, [("Hey, make that shorter.", None)])
+        self.assertEqual(engine.cleaned, [("Hey Dictait, make that shorter.", None)])
 
     def test_hey_before_an_instruction_over_a_selection_still_edits(self):
         self.assertTrue(worker.looks_like_instruction("Hey, make this shorter."))
@@ -769,7 +800,7 @@ class SnippetTests(unittest.TestCase):
         self.assertEqual(worker.restore_snippets("{{ snippet_0 }}!", ["x"]), "x!")
 
     def test_long_dictations_expand_triggers_after_their_stretches_are_tidied(self):
-        engine = ChunkEngine(["word " * 160 + "then my calendly.", "more words.", "done."])
+        engine = ChunkEngine(["word " * 230 + "then my calendly.", "more words.", "done."])
         with tempfile.TemporaryDirectory() as directory:
             events = run_session(engine, directory, 3, snippets=[CALENDLY])
         self.assertIn("then https://calendly.com/maya/30min.", events[-1]["text"])
@@ -779,20 +810,20 @@ class SnippetTests(unittest.TestCase):
 class UndoAndTranslateTests(unittest.TestCase):
     run_request = SnippetTests.run_request
 
-    def test_undo_that_is_recognised_only_on_its_own(self):
-        for said in ["Undo that.", "Hey, undo that.", "hey dictait, undo that please", "Okay, revert my last dictation."]:
+    def test_undo_that_requires_wake_word_or_explicit_dictation_reference(self):
+        for said in ["Hey Dictait, undo that.", "hey dictait, undo that please", "Dictait, undo that.", "Okay, revert my last dictation."]:
             self.assertTrue(worker.is_undo_command(said), said)
-        for said in ["Please undo that file change and push.", "I want to undo that.", "Hey, undo the migration."]:
+        for said in ["Undo that.", "Hey, undo that.", "Please undo that file change and push.", "I want to undo that.", "Hey, undo the migration."]:
             self.assertFalse(worker.is_undo_command(said), said)
 
     def test_undo_that_asks_the_app_to_remove_the_last_paste(self):
-        engine = Speaker("Hey, undo that.")
+        engine = Speaker("Hey Dictait, undo that.")
         engine.memory = Mock(**{"vocabulary.return_value": []})
         event = self.run_request(engine, previous_output="Sent.")
         self.assertEqual((event["mode"], event["text"]), ("undo", ""))
         self.assertEqual((engine.cleaned, engine.edits), ([], []))
         engine.memory.remember.assert_not_called()
-        engine = Speaker("Hey, undo that.")
+        engine = Speaker("Hey Dictait, undo that.")
         engine.smart_formatting = False
         self.assertNotIn("mode", self.run_request(engine, smart_formatting=False))
 
@@ -841,6 +872,134 @@ class UndoAndTranslateTests(unittest.TestCase):
             self.assertEqual(engine.translate("मैं कल आऊंगा।"), ("I will come tomorrow.", None))
         engine.llm = None
         self.assertEqual(engine.translate("मैं कल आऊंगा।")[0], "मैं कल आऊंगा।")
+
+
+class AccuracyAndIntentProtectionTests(unittest.TestCase):
+    def test_ai_app_long_speech_never_silently_switches_to_bullet_prompt_mode(self):
+        engine = worker.Engine(memory=False)
+        engine.llm = Mock()
+        engine.tokenizer = Mock()
+        engine.tokenizer.encode.return_value = list(range(60))
+        engine.app_kind = "ai"
+        seen_intents = []
+        original_prompt = engine.prompt
+
+        def capture_prompt(text, intent="cleanup"):
+            seen_intents.append(intent)
+            return [1, 2, 3]
+
+        engine.prompt = capture_prompt
+        long_speech = (" ".join(["check the accuracy of the transcription engine because it keeps changing my normal words and turning things into bullet points"] * 3)) + "."
+
+        def unchanged(*args, **kwargs):
+            yield SimpleNamespace(text="<unchanged>", finish_reason="stop")
+
+        modules = {
+            "mlx_lm": SimpleNamespace(stream_generate=unchanged),
+            "mlx_lm.sample_utils": SimpleNamespace(make_sampler=Mock()),
+        }
+        with patch.dict(sys.modules, modules):
+            text, warning = engine.clean(long_speech)
+        self.assertEqual(seen_intents, ["cleanup"])
+        self.assertEqual(text, long_speech)
+        self.assertIsNone(warning)
+        self.assertIsNotNone(original_prompt)
+
+    def test_valid_edit_blocks_unrequested_bullets_and_hallucinated_rewording(self):
+        raw = "What I am seeing is a lot of unwanted polishing and my intent is changed a lot."
+        # Unrequested bullet list invented during cleanup must be hard-rejected.
+        self.assertFalse(worker.valid_edit(raw, "- Unwanted polishing.\n- Intent changed a lot.", "cleanup", "light"))
+        self.assertFalse(worker.valid_edit(raw, "- Unwanted polishing.\n- Intent changed a lot.", "cleanup", "balanced"))
+        # Hallucinated / heavily rephrased content words ("polished money", "voices") must be rejected in light mode.
+        self.assertFalse(worker.valid_edit(raw, "What I am seeing is a lot of polished money and my voices are changing.", "cleanup", "light"))
+        # Faithful punctuation + filler cleanup passes cleanly.
+        self.assertTrue(worker.valid_edit("um what i am seeing is a lot of unwanted polishing and my intent is changed a lot",
+                                          "What I am seeing is a lot of unwanted polishing, and my intent is changed a lot.",
+                                          "cleanup", "light"))
+
+    def test_valid_edit_accepts_compound_numbers_and_unpunctuated_self_corrections(self):
+        self.assertTrue(worker.valid_edit("Meet at five, no at six.", "Meet at six.", "cleanup", "light"))
+        self.assertTrue(worker.valid_edit("We need twenty five boxes.", "We need 25 boxes.", "cleanup", "light"))
+        self.assertTrue(worker.valid_edit("Ship version 2, no, version 3 tomorrow.", "Ship version 3 tomorrow.", "cleanup", "light"))
+
+    def test_delete_this_stays_text_for_ai_and_code_apps(self):
+        raw = "Look at line 40. Delete this."
+        self.assertEqual(worker.apply_voice_commands(raw), raw)
+        self.assertEqual(worker.normalize_dictation("Keep this. Scratch that.", smart=False), "Keep this. Scratch that.")
+
+    def test_selection_edit_ignores_normal_replacement_dictation(self):
+        for replacement in [
+            "Add a retry button to the settings page.",
+            "Fix the bug in worker.py.",
+            "Make sure we test on macOS.",
+            "Put the config in JSON.",
+        ]:
+            self.assertFalse(worker.looks_like_instruction(replacement), replacement)
+        for edit_cmd in [
+            "Make this shorter.",
+            "Can we make this sound more confident?",
+            "I want this to be more formal.",
+            "Translate to Hindi",
+            "Hey Dictait, rewrite with bullet points.",
+            "Fix grammar",
+        ]:
+            self.assertTrue(worker.looks_like_instruction(edit_cmd), edit_cmd)
+
+    def test_whisper_prompt_preserves_personal_vocabulary_and_never_slices_mid_word(self):
+        personal = [f"CustomTerm{i}" for i in range(15)]
+        previous = "This is a long preceding paragraph before the cursor that should never push personal vocabulary off the front of the prompt."
+        prompt, kept = worker._build_whisper_prompt(personal, previous)
+        self.assertTrue(prompt.startswith("CustomTerm0, CustomTerm1"))
+        self.assertIn("CustomTerm0", kept)
+        self.assertLessEqual(len(prompt), 460)
+
+    def test_memory_terms_never_overwrite_raw_transcript_or_pollute_whisper_prompt(self):
+        engine = worker.Engine(memory=False)
+        engine.stt = Mock()
+        engine.stt.transcribe.return_value = {"language": "en", "segments": [{"text": "check accuracy and settings."}]}
+        engine.memory = Mock()
+        engine.memory.vocabulary.return_value = [{"word": "Accuracy", "alias": ""}, {"word": "Settings", "alias": ""}]
+        engine.memory.remember.return_value = "n1"
+        engine.memory.stats.return_value = {"terms": 2, "links": 0, "notes": 1}
+        with tempfile.TemporaryDirectory() as directory:
+            path = make_wav(directory)
+            output = io.StringIO()
+            req = {"command": "transcribe", "id": "m", "path": str(path), "language": "en", "cleanup": False,
+                   "vocabulary": [{"word": "Dictait", "alias": ""}]}
+            worker.serve(engine, [json.dumps(req)], output)
+            events = [json.loads(line) for line in output.getvalue().splitlines()]
+        # Auto-tagged memory terms must NOT enter Whisper's prompt or force-capitalize raw STT.
+        prompt_used = engine.stt.transcribe.call_args.kwargs["initial_prompt"]
+        self.assertIn("Dictait", prompt_used)
+        self.assertNotIn("Accuracy", prompt_used)
+        self.assertEqual(events[-2]["text"], "check accuracy and settings.")
+
+    def test_fit_to_context_preserves_proper_nouns_and_days(self):
+        self.assertEqual(worker.fit_to_context("Google announced it.", "I heard that"), " Google announced it.")
+        self.assertEqual(worker.fit_to_context("Monday works.", "Let's meet on"), " Monday works.")
+        self.assertEqual(worker.fit_to_context("Then we ship.", "We plan and"), " then we ship.")
+
+    def test_session_locks_detected_language_across_chunks(self):
+        seen_languages = []
+
+        class LangEngine(ChunkEngine):
+            detected_language = None
+
+            def transcribe(self, audio, language, previous=""):
+                seen_languages.append(language)
+                self.detected_language = "en"
+                return next(self.pieces)
+
+        engine = LangEngine(["first chunk.", "second chunk."])
+        with tempfile.TemporaryDirectory() as directory:
+            paths = [make_wav(directory, name="a.wav"), make_wav(directory, name="b.wav")]
+            requests = [
+                {"command": "chunk", "id": "lang", "index": 0, "path": str(paths[0]), "language": "auto"},
+                {"command": "transcribe", "id": "lang", "path": str(paths[1]), "language": "auto"},
+            ]
+            output = io.StringIO()
+            worker.serve(engine, [json.dumps(r) for r in requests], output)
+        self.assertEqual(seen_languages, ["auto", "en"])
 
 if __name__ == "__main__":
     unittest.main()

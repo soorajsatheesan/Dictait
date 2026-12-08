@@ -14,7 +14,7 @@ export class ModelWorker {
   private log: number | null = null
   private generation = 0
 
-  start(backend: string, cleanup: boolean): void {
+  start(backend: string, cleanup: boolean, cleanupModel = 'fast'): void {
     try { accessSync(paths.python, constants.X_OK) } catch {
       throw new Error('The speech engine is missing. Reinstall Dictait, or run install-macos.sh from the source.')
     }
@@ -23,19 +23,20 @@ export class ModelWorker {
     const token = this.generation
     const launch = () => {
       if (token !== this.generation) return
-      this.spawnWorker(backend, cleanup, token)
+      this.spawnWorker(backend, cleanup, cleanupModel, token)
     }
     if (prior) void prior.then(launch)
     else launch()
   }
 
-  private spawnWorker(backend: string, cleanup: boolean, token: number): void {
+  private spawnWorker(backend: string, cleanup: boolean, cleanupModel: string, token: number): void {
     mkdirSync(SUPPORT, { recursive: true })
     const logPath = join(SUPPORT, 'worker.log')
     // Bound logs across launches; audio and transcripts are never written here.
     try { if (statSync(logPath).size > 1_000_000) unlinkSync(logPath) } catch { /* no log yet */ }
     this.log = openSync(logPath, 'a')
-    const child = spawn(paths.python, ['-B', '-u', paths.worker, '--backend', backend, ...(cleanup ? [] : ['--no-cleanup'])], {
+    const cleanupArgs = cleanup ? ['--cleanup-model', cleanupModel === 'accurate' ? 'accurate' : 'fast'] : ['--no-cleanup']
+    const child = spawn(paths.python, ['-B', '-u', paths.worker, '--backend', backend, ...cleanupArgs], {
       env: { ...process.env, PYTHONUNBUFFERED: '1', PYTHONDONTWRITEBYTECODE: '1', PYTHONNOUSERSITE: '1', TOKENIZERS_PARALLELISM: 'false', HF_HUB_DISABLE_TELEMETRY: '1', DO_NOT_TRACK: '1' },
       stdio: ['pipe', 'pipe', this.log]
     }) as unknown as ChildProcessWithoutNullStreams

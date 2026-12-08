@@ -451,13 +451,21 @@ test('failed correction shortcut notifies visibly', async (t) => {
   assert.equal(notices.length, 1)
 })
 
-test('media is left alone by default', async (t) => {
+test('system sound and media pause by default, and keep leaves audio alone', async (t) => {
   const f = fixture(t)
   f.model.hotkey('dictate', true); f.model.hotkey('dictate', false)
   await f.flush()
   f.model.cancelRecording()
   await f.flush()
-  assert.deepEqual(f.media, [])
+  assert.deepEqual(f.media, ['pause', 'resume'])
+
+  const g = fixture(t)
+  g.model.stored.whileRecording = 'keep'
+  g.model.hotkey('dictate', true); g.model.hotkey('dictate', false)
+  await g.flush()
+  g.model.cancelRecording()
+  await g.flush()
+  assert.deepEqual(g.media, [])
 })
 
 test('lowered volume comes back when a dictation finishes', async (t) => {
@@ -773,4 +781,38 @@ test('snippets are validated, updated by trigger and bounded', async (t) => {
   await f.flush()
   assert.equal(f.model.requestOptions().snippets.length, 100)
   f.model.cancelRecording()
+})
+
+test('URL-based app detection, ephemeral IDE context terms, cleanup tiers, and raw transcript fallback work end-to-end', async (t) => {
+  const f = fixture(t)
+  // Browser URL detection works even when the tab title is a conversation subject rather than "Claude".
+  f.model.target = {
+    app: 'com.google.Chrome', appName: 'Google Chrome', editable: true, before: '', selected: '',
+    window: 'Dictait accuracy audit', url: 'https://claude.ai/chat/123'
+  }
+  const opts = f.model.requestOptions()
+  assert.equal(opts.app_kind, 'ai')
+  assert.equal(opts.cleanup_level, 'light')
+
+  // IDE document path yields ephemeral file & project names for accurate spelling.
+  f.model.target = {
+    app: 'com.microsoft.VSCode', appName: 'Code', editable: true, before: '', selected: '',
+    window: 'worker.py — Dictait', document: 'file:///Users/dev/Dictait/macos/backend/worker.py'
+  }
+  const ideOpts = f.model.requestOptions()
+  assert.ok(ideOpts.context_terms.includes('worker.py'))
+  assert.ok(ideOpts.context_terms.includes('Dictait'))
+
+  // Raw transcript is preserved in history and useRawLast swaps the last paste back to uncleaned speech.
+  const replacements = []
+  f.model.helper.replaceLast = async (...args) => { replacements.push(args); return 'replaced' }
+  f.model.state.phase = 'cleaning'
+  f.model.requestID = 'raw-test'
+  f.model.handle({ event: 'result', id: 'raw-test', text: 'Over polished text.', raw: 'my exact spoken words' })
+  await f.flush()
+  assert.equal(f.model.state.rawTranscript, 'my exact spoken words')
+  assert.equal(f.model.state.history[0].raw, 'my exact spoken words')
+  await f.model.useRawLast()
+  assert.deepEqual(replacements, [['Over polished text.', 'my exact spoken words']])
+  assert.equal(f.model.state.transcript, 'my exact spoken words')
 })

@@ -214,6 +214,8 @@ function parseFocus(value: unknown): FocusInfo | null {
     app: String(reply.app ?? ''), appName: String(reply.appName ?? ''),
     editable: typeof reply.editable === 'boolean' ? reply.editable : null,
     before: String(reply.before ?? ''), selected: String(reply.selected ?? ''), secure: Boolean(reply.secure),
-    window: String(reply.window ?? '')
+    window: String(reply.window ?? ''),
+    ...(typeof reply.url === 'string' && reply.url ? { url: reply.url } : {}),
+    ...(typeof reply.document === 'string' && reply.document ? { document: reply.document } : {})
   }
 }

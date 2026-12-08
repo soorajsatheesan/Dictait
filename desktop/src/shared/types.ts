@@ -9,7 +9,9 @@ export type Phase = 'preparing' | 'ready' | 'requestingMicrophone' | 'recording'
 export type Section = 'notes' | 'graph' | 'vocabulary' | 'snippets' | 'settings' | 'practice'
 export type Appearance = 'system' | 'light' | 'dark'
 export type MemoryMode = 'notes' | 'terms' | 'off'
-export type Backend = 'whisper' | 'parakeet'
+export type Backend = 'whisper' | 'whisper-large' | 'parakeet'
+export type CleanupLevel = 'light' | 'balanced' | 'polish'
+export type CleanupModel = 'fast' | 'accurate'
 export type Language = 'auto' | 'en' | 'hi'
 /** What happens to other audio while you dictate. */
 export type MediaMode = 'keep' | 'duck' | 'pause'
@@ -28,6 +30,10 @@ export interface Settings {
   backend: Backend
   language: Language
   cleanup: boolean
+  /** How much cleanup edits your words: light (exact words), balanced (natural grammar), or polish (app-aware). */
+  cleanupLevel: CleanupLevel
+  /** Local cleanup model tier: fast (2B) or accurate (4B). */
+  cleanupModel: CleanupModel
   autoPaste: boolean
   smartFormatting: boolean
   writingStyle: string
@@ -97,6 +103,8 @@ export interface Microphone {
 
 export interface HistoryEntry {
   text: string
+  /** Uncleaned speech transcript before LLM cleanup, for quick comparison or fallback. */
+  raw?: string
   at: number
   app: string
 }
@@ -153,6 +161,8 @@ export interface AppState {
   notice: string
   recordingStartedAt: number | null
   transcript: string
+  /** Uncleaned speech transcript of the latest dictation, before LLM cleanup. */
+  rawTranscript: string
   timing: string
   detectedLanguage: string
   microphoneAllowed: boolean

@@ -26,12 +26,15 @@ function words(): Set<string> {
 
 /** Same rule as the worker: a guessed term must read like a name, not a capitalized ordinary word. */
 function nameLike(term: string): boolean {
-  const parts = term.toLowerCase().match(/[\p{L}\p{N}\p{M}']+/gu) ?? []
+  const raw = term.match(/[\p{L}\p{N}\p{M}']+/gu) ?? []
+  const parts = raw.map((word) => word.toLowerCase())
   if (parts.length === 0) return false
   if (parts.every((word) => COMMON.has(word))) return false
   const ordinary = (word: string) => COMMON.has(word) || words().has(word)
   if (parts.length === 1) return !ordinary(parts[0])
-  return !parts.some((word) => COMMON.has(word)) || parts.some((word) => !ordinary(word))
+  if (parts.some((word) => !ordinary(word))) return true
+  const alpha = raw.filter((word) => /\p{L}/u.test(word))
+  return alpha.length > 0 && !parts.some((word) => COMMON.has(word)) && alpha.every((word) => /^\p{Lu}/u.test(word) || /[^\x00-\x7f]/.test(word[0]))
 }
 
 /** Fill the menu with already-saved dictations from before the app started. */
@@ -72,7 +75,14 @@ export async function readArchive(): Promise<Archive> {
         .map((row) => ({ id: row.id, body: row.body, created: Number(row.created) * 1000, language: row.language ?? '', terms: noteTerms.get(row.id) ?? [] }))
       const terms = (database.prepare('SELECT id, term, kind, uses FROM terms ORDER BY uses DESC, last_used DESC').all() as
         { id: number; term: string; kind: string; uses: number }[])
-        .filter((row) => row.kind !== 'term' || nameLike(row.term))
+        .filter((row) => {
+          if (row.kind === 'person') {
+            const raw = row.term.match(/[\p{L}\p{N}\p{M}']+/gu) ?? []
+            const alpha = raw.filter((word) => /\p{L}/u.test(word))
+            return alpha.length > 0 && !raw.some((word) => COMMON.has(word.toLowerCase())) && alpha.every((word) => /^\p{Lu}/u.test(word) || /[^\x00-\x7f]/.test(word[0]))
+          }
+          return row.kind !== 'topic' && nameLike(row.term)
+        })
         .map((row) => ({ id: Number(row.id), name: row.term, kind: row.kind, mentions: Number(row.uses) }))
       const kept = new Set(terms.map((term) => term.id))
       const links = (database.prepare('SELECT source, target, weight FROM links').all() as { source: number; target: number; weight: number }[])

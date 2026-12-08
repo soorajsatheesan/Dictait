@@ -1028,15 +1028,33 @@ enum Media {
     private typealias SendCommand = @convention(c) (UInt32, CFDictionary?) -> Bool
     private typealias IsPlaying = @convention(c) (DispatchQueue, @escaping @convention(block) (Bool) -> Void) -> Void
     private static let play: UInt32 = 0, pause: UInt32 = 1
+    /// Last active hold in this helper session, released automatically on EOF if Electron exits unexpectedly.
+    private static var activeHold: [String: Any]?
 
     static func handle(_ request: [String: Any]) -> [String: Any] {
         switch request["action"] as? String {
-        case "duck": return duck(to: (request["level"] as? Double) ?? 0.25)
-        case "restore": return ["ok": restore(request)]
-        case "pause": return pauseMedia()
-        case "resume": return ["ok": resume(request)]
+        case "duck":
+            let reply = duck(to: (request["level"] as? Double) ?? 0.25)
+            if reply["ok"] as? Bool == true, let hold = reply["hold"] as? [String: Any] { activeHold = hold }
+            return reply
+        case "restore":
+            activeHold = nil
+            return ["ok": restore(request)]
+        case "pause":
+            let reply = pauseMedia()
+            if reply["ok"] as? Bool == true, let hold = reply["hold"] as? [String: Any] { activeHold = hold }
+            return reply
+        case "resume":
+            activeHold = nil
+            return ["ok": resume(request)]
         default: return ["error": "Unknown media action."]
         }
+    }
+
+    static func releaseActiveHold() {
+        guard let hold = activeHold else { return }
+        activeHold = nil
+        _ = handle(hold)
     }
 
     // MARK: Volume
@@ -1071,10 +1089,66 @@ enum Media {
     }
 
     private static func muted(_ device: AudioDeviceID) -> Bool {
-        var where_ = address(kAudioDevicePropertyMute, kAudioObjectPropertyElementMain)
-        var value: UInt32 = 0
-        var size = UInt32(MemoryLayout<UInt32>.size)
-        return AudioObjectGetPropertyData(device, &where_, 0, nil, &size, &value) == noErr && value != 0
+        for element in [kAudioObjectPropertyElementMain, 1, 2] {
+            var where_ = address(kAudioDevicePropertyMute, element)
+            var value: UInt32 = 0
+            var size = UInt32(MemoryLayout<UInt32>.size)
+            if AudioObjectGetPropertyData(device, &where_, 0, nil, &size, &value) == noErr && value != 0 {
+                return true
+            }
+        }
+        return false
+    }
+
+    @discardableResult
+    private static func setMute(_ device: AudioDeviceID, _ element: UInt32, _ muted: Bool) -> Bool {
+        var where_ = address(kAudioDevicePropertyMute, element)
+        var value: UInt32 = muted ? 1 : 0
+        return AudioObjectSetPropertyData(device, &where_, 0, nil, UInt32(MemoryLayout<UInt32>.size), &value) == noErr
+    }
+
+    /// Silences the default output device and returns how to undo it, or nil if already muted/unavailable.
+    private static func muteSystem() -> [String: Any]? {
+        if let device = defaultOutput() {
+            if muted(device) { return nil }
+            for elements in [[kAudioObjectPropertyElementMain], [1, 2]] {
+                let usable = elements.filter { settable(device, kAudioDevicePropertyMute, $0) }
+                guard !usable.isEmpty else { continue }
+                let changed = usable.filter { setMute(device, $0, true) }
+                if !changed.isEmpty {
+                    return ["via": "mute", "device": Int(device), "elements": changed.map { Int($0) }]
+                }
+            }
+            // Output device lacks a mute property (some USB/Bluetooth outputs): drop volume to 0 and restore later.
+            let zero = duck(to: 0.0)
+            if zero["ok"] as? Bool == true, let hold = zero["hold"] as? [String: Any] {
+                return hold
+            }
+        }
+        if let alreadyMuted = appleScript("output muted of (get volume settings)")?.booleanValue, alreadyMuted {
+            return nil
+        }
+        if appleScript("set volume with output muted") != nil {
+            return ["via": "applescript-mute"]
+        }
+        return nil
+    }
+
+    @discardableResult
+    private static func unmuteSystem(_ hold: [String: Any]) -> Bool {
+        switch hold["via"] as? String {
+        case "mute":
+            guard let device = hold["device"] as? Int, let elements = hold["elements"] as? [Int] else { return false }
+            var ok = !elements.isEmpty
+            for element in elements {
+                if !setMute(AudioDeviceID(device), UInt32(element), false) { ok = false }
+            }
+            return ok
+        case "applescript-mute":
+            return appleScript("set volume without output muted") != nil
+        default:
+            return restore(hold)
+        }
     }
 
     /// Lowers the default output to `level` × its current volume and returns how to put it back.
@@ -1149,12 +1223,13 @@ enum Media {
         return done.wait(timeout: .now() + 0.5) == .success ? playing : nil
     }
 
-    /// Bundle identifiers of apps whose sound is media worth pausing, never calls or system sounds.
+    /// Bundle identifiers of apps whose sound is media worth pausing via MediaRemote/media keys.
     private static let mediaApps = [
         "com.apple.Music", "com.apple.podcasts", "com.apple.TV", "com.apple.QuickTimePlayerX", "com.apple.iBooksX", "com.spotify.client",
-        "com.tidal.desktop", "com.amazon.music", "com.deezer", "au.com.shiftyjelly", "com.colliderli.iina", "org.videolan.vlc",
-        "com.apple.Safari", "com.apple.WebKit", "com.google.Chrome", "com.brave.Browser", "company.thebrowser", "org.mozilla",
-        "com.microsoft.edgemac", "com.operasoftware", "com.vivaldi", "ai.perplexity.comet"
+        "com.tidal.desktop", "com.amazon.music", "com.deezer", "au.com.shiftyjelly", "com.colliderli.iina", "org.videolan.vlc", "io.mpv",
+        "com.apple.Safari", "com.apple.SafariTechnologyPreview", "com.apple.WebKit", "com.google.Chrome", "com.brave.Browser",
+        "company.thebrowser", "org.mozilla", "app.zen-browser", "com.microsoft.edgemac", "com.operasoftware", "com.vivaldi",
+        "ai.perplexity.comet", "tv.plex"
     ]
 
     /// Processes sending sound to an output device right now (macOS 14.2+), by pid.
@@ -1207,36 +1282,63 @@ enum Media {
         } else {
             playing = before?.values.contains(where: isMedia) ?? false
         }
-        guard playing else { return ["ok": false] }
-        if let send = sendCommand, send(pause, nil) {
-            return ["ok": true, "hold": ["action": "resume", "via": "mediaremote"]]
-        }
-        guard AXIsProcessTrusted() else { return ["ok": false] }
-        postPlayPauseKey()
-        // The key toggles whatever macOS considers Now Playing. If that started other audio instead,
-        // undo it rather than leave music playing over the dictation.
-        if let before {
-            let deadline = Date().addingTimeInterval(0.8)
-            while Date() < deadline {
-                usleep(100_000)
-                if let now = outputProcesses(), now.contains(where: { before[$0.key] == nil && isMedia($0.value) }) {
-                    postPlayPauseKey()
-                    return ["ok": false]
+        var playbackVia = "none"
+        if playing {
+            if let send = sendCommand, send(pause, nil) {
+                playbackVia = "mediaremote"
+                // On macOS 15.4+, MediaRemote can return true without pausing unentitled clients;
+                // verify output actually stopped and fall back to the media key if needed.
+                if let before, before.values.contains(where: isMedia) {
+                    usleep(160_000)
+                    let stillPlaying = outputProcesses()?.values.contains(where: isMedia) ?? false
+                    if stillPlaying, AXIsProcessTrusted() {
+                        postPlayPauseKey()
+                        playbackVia = "key"
+                    }
                 }
+            } else if AXIsProcessTrusted() {
+                postPlayPauseKey()
+                var startedOther = false
+                if let before {
+                    let deadline = Date().addingTimeInterval(0.6)
+                    while Date() < deadline {
+                        usleep(100_000)
+                        if let now = outputProcesses(), now.contains(where: { before[$0.key] == nil && isMedia($0.value) }) {
+                            postPlayPauseKey()
+                            startedOther = true
+                            break
+                        }
+                    }
+                }
+                if !startedOther { playbackVia = "key" }
             }
         }
-        return ["ok": true, "hold": ["action": "resume", "via": "key"]]
+        // Always mute system audio output while recording in pause mode so notifications,
+        // non-MediaRemote browsers/apps, and speakers can never bleed into the microphone.
+        let muteHold = muteSystem()
+        if playbackVia == "none" && muteHold == nil {
+            return ["ok": false]
+        }
+        var hold: [String: Any] = ["action": "resume", "via": playbackVia]
+        if let muteHold { hold["mute"] = muteHold }
+        return ["ok": true, "hold": hold]
     }
 
-    /// Resumes only what `pauseMedia` paused.
+    /// Unmutes system sound and resumes only media that `pauseMedia` actually paused.
     static func resume(_ hold: [String: Any]) -> Bool {
+        var ok = true
+        if let muteHold = hold["mute"] as? [String: Any] {
+            ok = unmuteSystem(muteHold)
+        }
         switch hold["via"] as? String {
-        case "mediaremote": return sendCommand?(play, nil) ?? false
+        case "mediaremote": return (sendCommand?(play, nil) ?? false) && ok
         case "key":
-            guard AXIsProcessTrusted() else { return false }
+            guard AXIsProcessTrusted() else { return ok }
             postPlayPauseKey()
-            return true
-        default: return false
+            return ok
+        case "none":
+            return ok
+        default: return hold["mute"] != nil ? ok : false
         }
     }
 }
@@ -1365,7 +1467,7 @@ func serve() -> Never {
                 axQueue.async { handle(request) }
             }
         }
-        mediaQueue.sync {} // Finish restoring the volume or resuming playback first.
+        mediaQueue.sync { Media.releaseActiveHold() } // Always restore volume/mute/playback if Electron quits unexpectedly.
         exit(0) // Dictait quit or crashed: never linger.
     }.start()
     application.run()

@@ -50,7 +50,7 @@ export function SettingsView({ state, onPractice }: { state: AppState; onPractic
           </Row>
           <Row title="While recording" detail={mediaDetail[settings.whileRecording]}>
             <Segmented label="While recording" value={settings.whileRecording} onChange={(value) => set({ whileRecording: value })}
-              options={[{ value: 'keep', label: 'Keep playing' }, { value: 'duck', label: 'Lower volume' }, { value: 'pause', label: 'Pause media' }]} />
+              options={[{ value: 'pause', label: 'Pause & mute' }, { value: 'duck', label: 'Lower volume' }, { value: 'keep', label: 'Keep playing' }]} />
           </Row>
           <Row title="Launch at login" detail={state.loginNeedsApproval ? 'macOS needs your approval in Login Items.' : 'Starts quietly in the menu bar.'}>
             {state.loginNeedsApproval && <button type="button" className="btn ghost" onClick={() => api.openLoginItems()}>Approve…</button>}
@@ -62,28 +62,48 @@ export function SettingsView({ state, onPractice }: { state: AppState; onPractic
         </Group>
 
         <Group title="Speech" note={!editable ? 'Model choices unlock when Dictait is idle.' : undefined}>
-          <div className="choice-cards" role="radiogroup" aria-label="Speech model">
+          <div className="choice-cards three" role="radiogroup" aria-label="Speech model">
             <Choice active={settings.backend === 'whisper'} disabled={!editable} onClick={() => set({ backend: 'whisper' })}
-              title="Whisper Turbo" tag="Default" detail="Broad multilingual coverage, including Hindi." />
+              title="Whisper Turbo" tag="Default" detail="Fast multilingual coverage, including Hindi." />
+            <Choice active={settings.backend === 'whisper-large'} disabled={!editable} onClick={() => set({ backend: 'whisper-large' })}
+              title="Whisper Large" detail="Highest accuracy for accents, Hinglish and technical speech." />
             <Choice active={settings.backend === 'parakeet'} disabled={!editable} onClick={() => set({ backend: 'parakeet' })}
-              title="Parakeet" detail="Quick English and European languages. No Hindi." />
+              title="Parakeet" detail="Fastest English and European languages. No Hindi." />
           </div>
           <MicrophoneRow value={settings.microphone} onChange={(value) => set({ microphone: value })} />
           <MicrophoneTest state={state} />
-          <Row title="Language" detail="Choosing English skips detection and is a touch faster.">
+          <Row title="Language" detail="Choosing English skips detection and avoids language switches.">
             <Segmented label="Language" value={settings.language} disabled={!editable} onChange={(value) => set({ language: value })}
-              options={[{ value: 'auto', label: 'Detect' }, { value: 'en', label: 'English' }, { value: 'hi', label: 'Hindi', disabled: settings.backend !== 'whisper', hint: 'Whisper only' }]} />
+              options={[{ value: 'auto', label: 'Detect' }, { value: 'en', label: 'English' }, { value: 'hi', label: 'Hindi', disabled: settings.backend === 'parakeet', hint: 'Whisper only' }]} />
           </Row>
         </Group>
 
         <Group title="Writing">
-          <Row title="Fix grammar and punctuation" detail="A local Qwen model removes fillers and tidies sentences, keeping your words.">
+          <Row title="Fix grammar and punctuation" detail="A local Qwen model fixes punctuation, fillers and self-corrections on this Mac.">
             <Switch label="Fix grammar" on={settings.cleanup} disabled={!editable} onChange={(value) => set({ cleanup: value })} />
           </Row>
-          <Row title="Follow spoken instructions" detail={<>Say “make this into bullet points” or “format this as an email” at the start or end.</>}>
+          {settings.cleanup && (
+            <>
+              <Row title="Cleanup strength" detail={settings.cleanupLevel === 'light'
+                ? 'Keeps your exact words, tone and intent. Only fixes punctuation, fillers and stutters.'
+                : settings.cleanupLevel === 'balanced'
+                  ? 'Fixes grammar and clarity while preserving your phrasing. Never invents bullet points.'
+                  : 'Polishes wording to match your writing style and active app tone.'}>
+                <Segmented label="Cleanup strength" value={settings.cleanupLevel} onChange={(value) => set({ cleanupLevel: value })}
+                  options={[{ value: 'light', label: 'Light' }, { value: 'balanced', label: 'Natural' }, { value: 'polish', label: 'Polished' }]} />
+              </Row>
+              <Row title="Cleanup model" detail={settings.cleanupModel === 'accurate'
+                ? 'Qwen3.5 4B (4-bit): stronger understanding of nuance and intent (~2.5 GB download once).'
+                : 'Qwen3.5 2B (4-bit): fastest responses with lighter memory use.'}>
+                <Segmented label="Cleanup model" value={settings.cleanupModel} disabled={!editable} onChange={(value) => set({ cleanupModel: value })}
+                  options={[{ value: 'fast', label: 'Fast · 2B' }, { value: 'accurate', label: 'Accurate · 4B' }]} />
+              </Row>
+            </>
+          )}
+          <Row title="Follow spoken instructions" detail={<>Say “Hey Dictait, bullet points” or “Hey Dictait, make that shorter”. Ordinary speech is never hijacked.</>}>
             <Switch label="Follow spoken instructions" on={settings.smartFormatting} onChange={(value) => set({ smartFormatting: value })} />
           </Row>
-          <Row title="Use the text around your cursor" detail="Reads the sentence before your cursor so names, spelling and flow match. Never saved, never leaves this Mac.">
+          <Row title="Use the text around your cursor" detail="Reads the sentence before your cursor and active file names so spelling and flow match. Never saved.">
             <Switch label="Use text around the cursor" on={settings.useContext} onChange={(value) => set({ useContext: value })} />
           </Row>
           <Row title="Edit selected text by voice" detail={<>Select text, press <Keys keys={shortcutKeys(settings.shortcuts.dictate)} small /> and say “make this shorter” or “translate to Hindi”.</>}>
@@ -97,15 +117,14 @@ export function SettingsView({ state, onPractice }: { state: AppState; onPractic
           <div className="commands">
             {[
               ['“Scratch that”', 'Removes the sentence you just said'],
-              ['“No, at six”', 'Corrections keep only what you meant'],
+              ['“No, at six” · “Actually, Tuesday”', 'Explicit self-corrections keep only what you meant'],
               ['“New line” · “New paragraph”', 'Breaks the text where you say it'],
-              ['“In bullet points” · “Number these”', 'At the start or end of what you say'],
-              ['“Summarize this”', 'Keeps names, numbers and facts'],
-              ['“Format this as an email”', 'Uses only what you said'],
-              ['“Make this shorter” · “more formal”', 'Also “friendlier”; at the start or end'],
-              ['“Hey, bullet points” · “Hey, summarize that”', 'Mid-dictation: applies to what you said before it, and is never typed'],
-              ['“Hey, make that shorter”', 'On its own, within 2 minutes: rewrites your last dictation in place'],
-              ['“Hey, undo that”', 'Removes your last dictation if you haven’t edited it'],
+              ['“Hey Dictait, bullet points” · “Hey Dictait, number these”', 'Formats what you say as a list without hijacking normal speech'],
+              ['“Hey Dictait, summarize this”', 'Keeps names, numbers and facts'],
+              ['“Hey Dictait, format this as an email”', 'Uses only what you said'],
+              ['“Hey Dictait, make this shorter” · “more formal”', 'Applies to what you just dictated'],
+              ['“Hey Dictait, make that shorter”', 'On its own, within 2 minutes: rewrites your last dictation in place'],
+              ['“Hey Dictait, undo that”', 'Removes your last dictation if you haven’t edited it'],
               ['“Insert my calendly”', 'Pastes one of your snippets exactly as saved'],
             ].map(([phrase, effect]) => (
               <div key={phrase} className="command"><span className="command-phrase">{phrase}</span><span className="command-effect">{effect}</span></div>
@@ -150,9 +169,9 @@ export function SettingsView({ state, onPractice }: { state: AppState; onPractic
 }
 
 const mediaDetail: Record<MediaMode, string> = {
-  keep: 'Music and videos keep playing while you dictate.',
+  keep: 'Music, videos and system sound keep playing while you dictate.',
   duck: 'Turns the Mac’s volume down to a quarter while you dictate, then back to where it was.',
-  pause: 'Pauses music and videos while you dictate, then resumes only what was playing.'
+  pause: 'Pauses playing media and mutes system sound while you dictate, then restores both when you finish.'
 }
 
 type Preset = 'controlSpace' | 'rightCommand' | 'rightOption' | 'fn'

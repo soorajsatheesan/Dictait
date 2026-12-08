@@ -69,13 +69,13 @@ export function createMock(real?: DictaitAPI): DictaitAPI {
   const failed = params.get('phase') === 'failed'
   const state: AppState = {
     phase: failed ? 'failed' : fresh ? 'preparing' : 'ready', message: failed ? 'The speech model could not load. Retry, or reinstall Dictait if it keeps failing.' : `${shortcutName(DEFAULT_SHORTCUTS.dictate)} to start. Press again to finish.`, notice: '', recordingStartedAt: null,
-    transcript: 'Discuss Dictait with Maya tomorrow.', timing: '0.74 s total · 0.44 s transcription', detectedLanguage: 'en',
+    transcript: 'Discuss Dictait with Maya tomorrow.', rawTranscript: 'Discuss Dictait with Maya tomorrow.', timing: '0.74 s total · 0.44 s transcription', detectedLanguage: 'en',
     microphoneAllowed: true, accessibilityAllowed: !fresh && !failed, shortcutRegistered: true, correctionShortcutRegistered: true, launchAtLogin: true, loginNeedsApproval: false,
     rememberedTerms: termList.length,
     settings: {
-      backend: 'whisper', language: 'auto', cleanup: true, autoPaste: true, smartFormatting: true, writingStyle: 'Keep my natural tone and wording.',
+      backend: 'whisper', language: 'auto', cleanup: true, cleanupLevel: 'light', cleanupModel: 'fast', autoPaste: true, smartFormatting: true, writingStyle: 'Keep my natural tone and wording.',
       memoryMode: 'notes', learnCorrections: true, appearance: 'system', useContext: true, voiceEdits: true, appTones: true, microphone: 'auto',
-      setupDone: params.get('section') !== 'setup', autoUpdate: true, feedbackSounds: true, shortcuts: { ...DEFAULT_SHORTCUTS }, whileRecording: 'keep',
+      setupDone: params.get('section') !== 'setup', autoUpdate: true, feedbackSounds: true, shortcuts: { ...DEFAULT_SHORTCUTS }, whileRecording: 'pause',
       tones: {
         ai: 'Write it as a clear request to an AI assistant: the goal first, then details and constraints. Keep file names, code terms and commands exact.',
         messaging: 'Casual and brief, like a chat message. No greeting or sign-off unless I say one.',

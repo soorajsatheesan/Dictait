@@ -135,6 +135,25 @@ class MemoryTests(unittest.TestCase):
         linked = self.memory.db.execute("SELECT count(*) FROM note_terms WHERE note_id=?", (note_id,)).fetchone()[0]
         self.assertEqual(linked, 0)
 
+    def test_topics_and_ordinary_english_words_never_enter_spelling_vocabulary(self):
+        self.memory.remember(
+            "Accuracy and settings for bullet points and login page in Dictait with Maya.",
+            [
+                {"term": "Accuracy", "kind": "technical"},
+                {"term": "Settings", "kind": "topic"},
+                {"term": "bullet points", "kind": "topic"},
+                {"term": "login page", "kind": "technical"},
+                {"term": "Dictait", "kind": "project"},
+                {"term": "Maya", "kind": "person"},
+            ],
+            "en",
+        )
+        words = [entry["word"] for entry in self.memory.vocabulary()]
+        self.assertIn("Dictait", words)
+        self.assertIn("Maya", words)
+        for noisy in ("Accuracy", "Settings", "bullet points", "login page"):
+            self.assertNotIn(noisy, words)
+
 
 if __name__ == "__main__":
     unittest.main()

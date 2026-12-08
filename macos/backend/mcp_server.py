@@ -13,7 +13,7 @@ import time
 from pathlib import Path
 
 SUPPORT = Path.home() / "Library" / "Application Support" / "Dictait"
-SERVER_INFO = {"name": "dictait", "version": "0.8.0"}
+SERVER_INFO = {"name": "dictait", "version": "0.9.0"}
 PROTOCOL_VERSION = "2024-11-05"
 
 TOOLS = [

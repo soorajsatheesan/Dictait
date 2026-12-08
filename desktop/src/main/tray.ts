@@ -94,7 +94,12 @@ export class StatusMenu {
     if (state.history.length) {
       const canPaste = state.phase === 'ready'
       items.push(
-        { label: 'Paste last dictation', ...accelerator(shortcutAccelerator(shortcuts.pasteLast)), enabled: canPaste, click: () => void model.pasteLast() },
+        { label: 'Paste last dictation', ...accelerator(shortcutAccelerator(shortcuts.pasteLast)), enabled: canPaste, click: () => void model.pasteLast() }
+      )
+      if (state.history[0]?.raw) {
+        items.push({ label: 'Use uncleaned original', enabled: canPaste, click: () => void model.useRawLast() })
+      }
+      items.push(
         {
           label: 'Recent dictations', enabled: canPaste, submenu: state.history.map((entry, index) => ({
             label: entry.text.replace(/\s+/g, ' ').slice(0, 60) + (entry.text.length > 60 ? '…' : ''),
@@ -109,13 +114,21 @@ export class StatusMenu {
       { type: 'separator' },
       { label: 'Automatic paste', type: 'checkbox', checked: settings.autoPaste, click: set({ autoPaste: !settings.autoPaste }) },
       { label: 'Grammar cleanup', type: 'checkbox', enabled: editable, checked: settings.cleanup, click: set({ cleanup: !settings.cleanup }) },
+      {
+        label: 'Cleanup strength', enabled: Boolean(settings.cleanup), submenu: [
+          { label: 'Light · keep exact words', type: 'radio', checked: (settings.cleanupLevel ?? 'light') === 'light', click: set({ cleanupLevel: 'light' }) },
+          { label: 'Natural · light grammar', type: 'radio', checked: settings.cleanupLevel === 'balanced', click: set({ cleanupLevel: 'balanced' }) },
+          { label: 'Polished · app-aware', type: 'radio', checked: settings.cleanupLevel === 'polish', click: set({ cleanupLevel: 'polish' }) }
+        ]
+      },
       { label: 'Launch at login', type: 'checkbox', checked: state.launchAtLogin, click: () => model.setLaunchAtLogin(!state.launchAtLogin) }
     )
     if (state.loginNeedsApproval) items.push({ label: 'Approve in Login Items…', click: () => void shell.openExternal('x-apple.systempreferences:com.apple.LoginItems-Settings.extension') })
     items.push(
       {
         label: 'Speech recognition', submenu: [
-          { label: 'Whisper Turbo', type: 'radio', enabled: editable, checked: settings.backend === 'whisper', click: set({ backend: 'whisper' }) },
+          { label: 'Whisper Turbo · fast multilingual', type: 'radio', enabled: editable, checked: settings.backend === 'whisper', click: set({ backend: 'whisper' }) },
+          { label: 'Whisper Large · highest accuracy', type: 'radio', enabled: editable, checked: settings.backend === 'whisper-large', click: set({ backend: 'whisper-large' }) },
           { label: 'Parakeet · English / European languages', type: 'radio', enabled: editable, checked: settings.backend === 'parakeet', click: set({ backend: 'parakeet' }) }
         ]
       },
@@ -123,7 +136,7 @@ export class StatusMenu {
         label: 'Language', submenu: [
           { label: 'Detect automatically', type: 'radio', checked: settings.language === 'auto', click: set({ language: 'auto' }) },
           { label: 'English · skip detection', type: 'radio', checked: settings.language === 'en', click: set({ language: 'en' }) },
-          { label: 'Hindi', type: 'radio', enabled: settings.backend === 'whisper', checked: settings.language === 'hi', click: set({ language: 'hi' }) }
+          { label: 'Hindi', type: 'radio', enabled: settings.backend !== 'parakeet', checked: settings.language === 'hi', click: set({ language: 'hi' }) }
         ]
       },
       { type: 'separator' },
