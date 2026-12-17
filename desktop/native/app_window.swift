@@ -93,6 +93,8 @@ private let kBridgeJS = """
   };
   window.dictait = {
     preview: false,
+    importNames: () => invoke('studio:import'),
+    studioAction: (action, value) => invoke('studio:action', [action, value]),
     getState: () => invoke('state:get'),
     onState: (cb) => sub('state', cb),
     onLevel: (cb) => sub('level', cb),
@@ -397,6 +399,21 @@ final class NativeDesktopWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
         switch ch {
         case "__drag":
             if let ev = NSApp.currentEvent { window?.performDrag(with: ev) }
+        case "studio:import":
+            let panel = NSOpenPanel()
+            panel.canChooseDirectories = true
+            panel.canChooseFiles = false
+            panel.prompt = "Scan project"
+            panel.message = "Read local source files for names. Review the generated rules before saving."
+            panel.begin { [weak self] response in
+                guard response == .OK, let url = panel.url else { self?.resolve(id, ok: true, value: ""); return }
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let rules = Studio.importNames(url)
+                    DispatchQueue.main.async { self?.resolve(id, ok: true, value: rules) }
+                }
+            }
+        case "studio:action":
+            resolve(id, ok: true, value: c.studioAction(args.first as? String ?? "", args.last as? String ?? ""))
         case "state:get": resolve(id, ok: true, value: c.stateJSON())
         case "archive:read":
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in

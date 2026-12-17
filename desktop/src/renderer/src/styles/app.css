@@ -460,3 +460,12 @@ q { quotes: '“' '”'; }
   .practice-lesson { padding: 8px; font-size: 12px; }
   .practice-label { align-items: flex-start; flex-direction: column; gap: 3px; }
 }
+
+.studio .teach { display: grid; gap: 14px; }
+.studio-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.studio-option { display: flex; gap: 10px; align-items: flex-start; cursor: pointer; }
+.studio-option input { margin-top: 3px; }
+.studio-option .field-help { display: block; margin-top: 3px; }
+.studio summary { cursor: pointer; }
+.studio pre { white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; line-height: 1.5; }
+.studio textarea { width: 100%; }

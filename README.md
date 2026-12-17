@@ -110,6 +110,19 @@ Models load once and stay warm in one worker process. On an M-series Mac a short
 
 ---
 
+## Studio on Mac
+
+Open **Studio** with **⌘7** in the native Mac app. With the default local Parakeet worker, all six tools work without an LLM.
+
+- **Multi-recording draft**. Select Draft and choose Capture to Draft. Use your normal dictation shortcut across apps. Each recording appends a paragraph. Stop capture to resume normal pasting, then edit and copy the draft.
+- **Prompt composer**. Choose Context, Task, Requirements, Constraints or Output as the capture destination. Preview and copy the filled sections together. Draft stays separate.
+- **Phonetic memory**. Enable this to match close English spelling variants of capitalized names in Vocabulary. This uses sound and spelling rules. It does not train a voice model.
+- **Correction learning**. Enable suggestions and edit a pasted word in place. Dictait checks the same field once after ten seconds, skipping password fields, unsupported editors and pastes over 500 characters. Starting another recording cancels the check. After two matching edits, review the suggestion in Studio. Only approved pairs enter Vocabulary.
+- **Project vocabulary**. Enter one rule per line, such as `Atlas => user profile => UserProfile`. The first field matches part of the focused app name, window title, URL or document path. Import project names scans a selected folder locally for filenames and declarations. Review and save the rules. Reimport to pick up later changes.
+- **Developer mode**. Dictate a complete phrase such as “function named get user details”, “file name app coordinator dot swift”, “localhost three thousand” or “hex hash double F zero zero double F”. Dictait types the result without executing commands.
+
+Studio saves text, project rules and correction pairs in `~/Library/Application Support/Dictait/studio.json`, independently of Notes. Quitting stops capture. To clear a section, delete its text and save edits. Turning off correction learning removes pending suggestions.
+
 ## Build from source
 
 Needs Python 3.11 to 3.13 and Node 20 or later. Or hand [SETUP.md](SETUP.md) to your coding agent.

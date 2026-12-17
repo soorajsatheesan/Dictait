@@ -1,6 +1,6 @@
 import { AnimatePresence, motion } from 'motion/react'
 import { useEffect, useRef } from 'react'
-import { AlertTriangle, BookA, Mic, NotebookText, Square, RotateCw, Settings2, TextQuote, Waypoints, GraduationCap, type LucideIcon } from 'lucide-react'
+import { AlertTriangle, BookA, Mic, NotebookText, Square, RotateCw, Settings2, TextQuote, Waypoints, GraduationCap, PanelsTopLeft, type LucideIcon } from 'lucide-react'
 import type { AppState, Phase, Section } from '@shared/types'
 import { clock } from '../lib/format'
 import { gentle, snappy } from '../lib/motion'
@@ -14,7 +14,8 @@ const sections: { id: Section; label: string; icon: LucideIcon; key: string }[] 
   { id: 'vocabulary', label: 'Vocabulary', icon: BookA, key: '3' },
   { id: 'snippets', label: 'Snippets', icon: TextQuote, key: '4' },
   { id: 'settings', label: 'Settings', icon: Settings2, key: '5' },
-  { id: 'practice', label: 'Practice', icon: GraduationCap, key: '6' }
+  { id: 'practice', label: 'Practice', icon: GraduationCap, key: '6' },
+  { id: 'studio', label: 'Studio', icon: PanelsTopLeft, key: '7' }
 ]
 
 const phaseCopy: Record<Phase, { title: string; tone: 'good' | 'live' | 'busy' | 'warn' }> = {
@@ -38,13 +39,13 @@ export function Sidebar({ section, onNavigate, state, counts }: {
         <span className="display brand-name">Dictait</span>
       </div>
       <nav className="nav" aria-label="Sections">
-        {sections.map(({ id, label, icon: Icon, key }) => {
+        {sections.filter(({ id }) => id !== 'studio' || !!state?.studio).map(({ id, label, icon: Icon, key }) => {
           const active = id === section
           return (
             <button key={id} type="button" className={`nav-item ${active ? 'active' : ''}`} onClick={() => onNavigate(id)} aria-current={active ? 'page' : undefined} title={`${label}  ⌘${key}`}>
               {active && <motion.span layoutId="nav-active" className="nav-active" transition={snappy} />}
               <Icon size={16} strokeWidth={active ? 2.2 : 1.9} className="nav-icon" />
-              <span className="nav-label">{label}</span>
+              <span className="nav-label">{id === 'studio' && state?.studio?.capture ? 'Studio · ' + state.studio.capture : label}</span>
               {counts[id] !== undefined && <span className="nav-count mono">{counts[id]}</span>}
             </button>
           )

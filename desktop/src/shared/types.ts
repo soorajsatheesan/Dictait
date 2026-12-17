@@ -6,7 +6,7 @@ export const MAX_DICTATION_SECONDS = 30 * 60
 export const HOLD_TO_TALK_MS = 1200
 
 export type Phase = 'preparing' | 'ready' | 'requestingMicrophone' | 'recording' | 'transcribing' | 'cleaning' | 'failed'
-export type Section = 'notes' | 'graph' | 'vocabulary' | 'snippets' | 'settings' | 'practice'
+export type Section = 'notes' | 'graph' | 'vocabulary' | 'snippets' | 'settings' | 'practice' | 'studio'
 export type Appearance = 'system' | 'light' | 'dark'
 export type MemoryMode = 'notes' | 'terms' | 'off'
 export type Backend = 'whisper' | 'whisper-large' | 'parakeet'
@@ -151,7 +151,18 @@ export interface CorrectionExample {
   corrected: string
 }
 
+export interface StudioState {
+  capture: string
+  blocks: Record<string, string>
+  projects: string
+  developer: boolean
+  phonetic: boolean
+  learning: boolean
+  corrections: Record<string, number>
+}
+
 export interface AppState {
+  studio?: StudioState
   correction: CorrectionDraft | null
   microphoneName: string
   micTestActive: boolean
@@ -257,6 +268,8 @@ export interface WordResult {
 }
 
 export interface DictaitAPI {
+  studioAction?(action: string, value: string): Promise<string>
+  importNames?(): Promise<string>
   preview: boolean
   getState(): Promise<AppState>
   onState(callback: (state: AppState) => void): () => void

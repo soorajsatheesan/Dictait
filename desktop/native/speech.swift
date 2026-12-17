@@ -7,12 +7,48 @@ import Accelerate
 import Darwin
 import Foundation
 
+// Conservative English sound key. Only infer near spellings of explicit entries.
+func soundKey(_ word: String) -> String {
+    let normalized = word.lowercased().replacingOccurrences(of: "ph", with: "f")
+        .replacingOccurrences(of: "ck", with: "k").replacingOccurrences(of: "sh", with: "s")
+    var key = ""
+    for c in normalized {
+        let next: Character
+        switch c {
+        case "a","e","i","o","u","y": next = "a"
+        case "c","q": next = "k"
+        case "z": next = "s"
+        default: next = c
+        }
+        if key.last != next { key.append(next) }
+    }
+    return key
+}
+
+func nearNames(_ text: String, words: [String:String]) -> String {
+    var names: [String:[String:String]] = [:]
+    for (alias, word) in words where alias.count >= 5 && word.first?.isUppercase == true &&
+        alias.allSatisfy({ $0.isASCII && $0.isLetter }) {
+        names[soundKey(alias), default: [:]][alias] = word
+    }
+    guard !names.isEmpty else { return text }
+    let regex = try! NSRegularExpression(pattern: #"(?<![\w@./-])[A-Za-z]{5,40}(?![\w@/-]|\.[A-Za-z])"#)
+    let result = NSMutableString(string: text)
+    for match in regex.matches(in: text, range: NSRange(location: 0, length: result.length)).reversed() {
+        let token = result.substring(with: match.range).lowercased()
+        guard words[token] == nil, let options = names[soundKey(token)], Set(options.values).count == 1,
+              let name = options.values.first, options.keys.contains(where: { $0.difference(from: token).count <= 2 }) else { continue }
+        result.replaceCharacters(in: match.range, with: name)
+    }
+    return result as String
+}
+
 // Only explicit vocabulary entries may change literal dictation. Match the original once
 // so an inserted spelling never triggers another rule. Keep the raw result for undo.
-func personalSpelling(_ text: String, _ request: [String: Any]) -> String {
-    guard !text.isEmpty, let entries = request["vocabulary"] as? [[String: Any]], !entries.isEmpty else { return text }
+func personalSpelling(_ original: String, _ request: [String: Any]) -> String {
+    guard !original.isEmpty, let entries = request["vocabulary"] as? [[String: Any]], !entries.isEmpty else { return original }
     var words: [String: String] = [:]
-    for entry in entries.prefix(200) {
+    for entry in entries.prefix(350) {
         guard let word = (entry["word"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
               !word.isEmpty, word.count <= 100 else { continue }
         let aliases = (entry["alias"] as? String ?? "").components(separatedBy: "|")
@@ -21,7 +57,8 @@ func personalSpelling(_ text: String, _ request: [String: Any]) -> String {
             if !key.isEmpty, key.count <= 100, words[key] == nil { words[key] = word }
         }
     }
-    guard !words.isEmpty else { return text }
+    guard !words.isEmpty else { return original }
+    let text = request["phonetic"] as? Bool == true ? nearNames(original, words: words) : original
     let alternatives = words.keys.sorted { $0.utf16.count > $1.utf16.count }
         .map(NSRegularExpression.escapedPattern(for:)).joined(separator: "|")
     let pattern = #"(?<![\w@])(?:"# + alternatives + #")(?![\w@])"#

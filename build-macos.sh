@@ -84,7 +84,7 @@ else
         -framework QuartzCore -framework WebKit -framework ServiceManagement \
         -framework CryptoKit \
         -o "$DICTAIT_ROOT/desktop/build/bin/Dictait" \
-        native/app_main.swift native/app_types.swift native/app_memory.swift \
+        native/app_main.swift native/studio.swift native/app_types.swift native/app_memory.swift \
         native/app_worker.swift native/app_coordinator.swift native/app_window.swift \
         native/app_tray_updater.swift native/helper.swift native/hud.swift native/recorder.swift
     strip -x "$DICTAIT_ROOT/desktop/build/bin/Dictait"

@@ -492,7 +492,7 @@ final class DictaitAppDelegate: NSObject, NSApplicationDelegate {
 
         let viewItem = NSMenuItem()
         let viewMenu = NSMenu(title: "View")
-        for (i, sec) in ["notes", "graph", "vocabulary", "snippets", "settings", "practice"].enumerated() {
+        for (i, sec) in ["notes", "graph", "vocabulary", "snippets", "settings", "practice", "studio"].enumerated() {
             viewMenu.addItem(ActionItem(sec.capitalized, key: "\(i + 1)", mods: [.command]) { [weak self] in self?.window.show(section: sec) })
         }
         viewItem.submenu = viewMenu
@@ -519,7 +519,7 @@ final class DictaitAppDelegate: NSObject, NSApplicationDelegate {
 
     private func runUISelfTest(outDir: String?) {
         window.show(section: "notes", headless: true)
-        let views = ["Notes", "Graph", "Vocabulary", "Snippets", "Settings", "Practice"]
+        let views = ["Notes", "Graph", "Vocabulary", "Snippets", "Settings", "Practice", "Studio"]
         var step = 0
         func jsonStr(_ v: Any?) -> String {
             guard let v, JSONSerialization.isValidJSONObject(v),
@@ -538,6 +538,8 @@ final class DictaitAppDelegate: NSObject, NSApplicationDelegate {
               const a2 = await window.dictait.readArchive();
               const cachedMs = +(performance.now() - t1).toFixed(2);
               const st0 = await window.dictait.getState();
+              const studioOk = !!st0.studio && document.querySelectorAll('.studio .studio-option').length === 3 &&
+                !!document.querySelector('.studio textarea');
               const addW = await window.dictait.addWord('Zorblax', 'zor blocks');
               const st1 = await window.dictait.getState();
               const added = st1.vocabulary.find(v => v.word === 'Zorblax');
@@ -554,7 +556,7 @@ final class DictaitAppDelegate: NSObject, NSApplicationDelegate {
               const sugg = await window.dictait.suggestions();
               return {
                 ok: true,
-                notes: a1.notes.length, notes2: a2.notes.length,
+                studioOk, notes: a1.notes.length, notes2: a2.notes.length,
                 terms: a1.terms.length, links: a1.links.length,
                 coldMs, cachedMs,
                 wordOk: !!added && !!(addW && addW.ok !== false) && remW !== null,
@@ -623,7 +625,7 @@ final class DictaitAppDelegate: NSObject, NSApplicationDelegate {
                     self.window.evalJS(probeJS) { res, err in
                         print("VIEW \(name): \(jsonStr(res)) err=\(err?.localizedDescription ?? "none")")
                         fflush(stdout)
-                        if let outDir, ["Notes", "Graph", "Settings"].contains(name) {
+                        if let outDir, ["Notes", "Graph", "Settings", "Studio"].contains(name) {
                             self.window.capturePNG { png in
                                 if let png { try? png.write(to: URL(fileURLWithPath: "\(outDir)/wk-\(name.lowercased()).png")) }
                                 nextView()

@@ -110,7 +110,7 @@ final class HUDController {
         let message = c.message
         switch phase {
         case "recording":
-            return ("recording", c.live.editing ? "Editing selection" : c.live.translating ? "Translating" : "Listening", "")
+            return ("recording", !c.capture.isEmpty ? "Studio · " + c.capture : c.live.editing ? "Editing selection" : c.live.translating ? "Translating" : "Listening", "")
         case "requestingMicrophone":
             return ("microphone", "Allow microphone", "Choose Allow in the prompt")
         case "transcribing", "cleaning":
@@ -279,6 +279,77 @@ final class HUDController {
 
 final class AppCoordinator {
     var stored: [String: Any]
+    var studio = Studio.load()
+    var capture = ""
+    private var learningGeneration = 0
+
+    func studioAction(_ action: String, _ value: String) -> String {
+        var next = studio
+        switch action {
+        case "capture":
+            guard (phase == "ready" || (phase == "failed" && value.isEmpty)), value.isEmpty || Studio.sections.contains(value) else { return "Finish recording first." }
+            capture = value
+            emitState()
+            return ""
+        case "developer": next.developer = value == "on"
+        case "phonetic": next.phonetic = value == "on"
+        case "learning":
+            next.learning = value == "on"
+            learningGeneration += 1
+            if !next.learning { next.corrections.removeAll() }
+        case "dismiss": next.corrections.removeValue(forKey: value)
+        case "projects":
+            guard value.count <= 40000, value.split(separator: "\n").count <= 150 else { return "Keep up to 150 project rules." }
+            for line in value.split(separator: "\n") {
+                let parts = line.components(separatedBy: "=>").map { $0.trimmingCharacters(in: .whitespaces) }
+                if parts.count != 3 || !parts.allSatisfy({ !$0.isEmpty && $0.count <= 100 }) {
+                    return "Each line needs project => spoken form => spelling, up to 100 characters per field."
+                }
+            }
+            next.projects = value
+        default:
+            guard Studio.sections.contains(action), value.count <= 100000 else { return "Invalid section or over 100,000 characters." }
+            next.blocks[action] = value
+        }
+        do { try next.save() } catch { return "Couldn’t save Studio changes." }
+        studio = next
+        emitState()
+        return ""
+    }
+
+    // Verify the exact pasted range, then check it once in the same focused field.
+    private func observeEdit(_ pasted: String) {
+        guard studio.learning, pasted.count <= 500, !pasted.isEmpty else { return }
+        learningGeneration += 1
+        let generation = learningGeneration
+        axQueue.async { [weak self] in
+            guard let field = focusedElement(), string(field, kAXSubroleAttribute) != "AXSecureTextField",
+                  editable(field) == true,
+                  let end = selectedRange(field)?.location, let count = characterCount(field) else { return }
+            let start = end - pasted.utf16.count
+            guard start >= 0, text(field, in: CFRange(location: start, length: end-start)) == pasted else { return }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [weak self] in
+                guard let self, self.studio.learning, self.learningGeneration == generation else { return }
+                axQueue.async {
+                    guard let current = focusedElement(), CFEqual(field, current),
+                          string(current, kAXSubroleAttribute) != "AXSecureTextField",
+                          let length = characterCount(current) else { return }
+                    let size = end-start + length-count
+                    guard size > 0, abs(length-count) <= 32,
+                          let revised = text(current, in: CFRange(location: start, length: size)),
+                          let pair = Studio.correction(pasted, revised) else { return }
+                    DispatchQueue.main.async {
+                        guard self.studio.learning, self.learningGeneration == generation,
+                              self.studio.corrections.count < 100 || self.studio.corrections[pair] != nil else { return }
+                        self.studio.corrections[pair, default: 0] += 1
+                        do { try self.studio.save() } catch { self.notice = "Couldn’t save the spelling suggestion." }
+                        self.emitState()
+                    }
+                }
+            }
+        }
+    }
+
     var personal: Personalization
     private var personalMtime: TimeInterval = -1
 
@@ -403,6 +474,9 @@ final class AppCoordinator {
 
     func stateJSON() -> [String: Any] {
         [
+            "studio": ["capture": capture, "blocks": studio.blocks, "projects": studio.projects,
+                       "phonetic": studio.phonetic, "developer": studio.developer, "learning": studio.learning,
+                       "corrections": studio.corrections.filter { $0.value >= 2 }] as [String: Any],
             "correction": correction as Any? ?? NSNull(),
             "microphoneName": microphoneName,
             "micTestActive": micTestActive,
@@ -795,6 +869,7 @@ final class AppCoordinator {
 
     private func beginRecording(translate: Bool) {
         stopMicrophoneTest()
+        learningGeneration += 1
         recordingToken += 1
         let token = recordingToken
         let startedAt = nowEpochMs()
@@ -834,7 +909,7 @@ final class AppCoordinator {
             if let t = fetchedTarget {
                 self.target = t
                 let voiceEdits = (self.stored["voiceEdits"] as? Bool) ?? false
-                let editing = voiceEdits && !self.translating && (t["editable"] as? Bool) == true && (t["secure"] as? Bool) != true && !((t["selected"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                let editing = self.capture.isEmpty && voiceEdits && !self.translating && (t["editable"] as? Bool) == true && (t["secure"] as? Bool) != true && !((t["selected"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 self.live.editing = editing
                 self.live.appName = (t["appName"] as? String) ?? ""
                 self.hud.onLiveChanged()
@@ -1045,7 +1120,7 @@ final class AppCoordinator {
     }
 
     private func requestOptions() -> [String: Any] {
-        let mem = practicing ? "off" : memoryMode
+        let mem = (practicing || !capture.isEmpty) ? "off" : memoryMode
         if isLiteralParakeet {
             return ["language": "en", "cleanup": false, "task": "transcribe", "memory": mem, "smart_formatting": false, "previous_output": ""]
         }
@@ -1059,7 +1134,7 @@ final class AppCoordinator {
         let ws = String(((stored["writingStyle"] as? String) ?? "").prefix(300))
         let style = [ws, tone.isEmpty ? "" : "In \((target?["appName"] as? String) ?? ""): \(tone)"].filter { !$0.isEmpty }.joined(separator: "\n")
         let last = (lastPasted != nil && nowEpochMs() - lastPasted!.at < kFollowUpMs) ? lastPasted!.text : ""
-        let useContext = (stored["useContext"] as? Bool) ?? true
+        let useContext = capture.isEmpty && ((stored["useContext"] as? Bool) ?? true)
         let learnCorrections = (stored["learnCorrections"] as? Bool) ?? true
         let vocab = personal.vocabulary.map { ["word": $0["word"] ?? "", "alias": $0["alias"] ?? ""] }
         let snips = personal.snippets.map { ["trigger": $0["trigger"] ?? "", "content": $0["content"] ?? ""] }
@@ -1081,7 +1156,7 @@ final class AppCoordinator {
             "context": before,
             "selection": sel,
             "app_kind": kind,
-            "previous_output": practicing ? "" : String(last.prefix(6000))
+            "previous_output": practicing || !capture.isEmpty ? "" : String(last.prefix(6000))
         ]
     }
 
@@ -1166,7 +1241,7 @@ final class AppCoordinator {
                 }
             }
         }
-        if !isLiteralParakeet, let g = targetGroup {
+        if !isLiteralParakeet || !studio.projects.isEmpty, let g = targetGroup {
             g.notify(queue: .main, execute: proceed)
         } else if !practicing, let onOwnPractice {
             onOwnPractice { [weak self] p in self?.practicing = p; proceed() }
@@ -1177,6 +1252,7 @@ final class AppCoordinator {
 
     private func sendRequest(id: String, requests: [[String: Any]]) {
         requestID = id
+        let project = studio.rules(target)
         for var request in requests {
             // Apply personal spellings once, after all audio pieces have been joined.
             if request["command"] as? String != "chunk", request["vocabulary"] == nil, !personal.vocabulary.isEmpty {
@@ -1184,6 +1260,13 @@ final class AppCoordinator {
             }
             if request["command"] as? String != "chunk", request["snippets"] == nil, !personal.snippets.isEmpty {
                 request["snippets"] = personal.snippets.map { ["trigger": $0["trigger"] ?? "", "content": $0["content"] ?? ""] }
+            }
+            if request["command"] as? String != "chunk" {
+                if !project.isEmpty {
+                    request["vocabulary"] = project + (request["vocabulary"] as? [[String: Any]] ?? [])
+                }
+                request["phonetic"] = studio.phonetic
+                if !capture.isEmpty { request["memory"] = "off" }
             }
             worker.send(request)
         }
@@ -1266,7 +1349,9 @@ final class AppCoordinator {
             guard (event["id"] as? String) == requestID else { return }
             watchdog?.cancel(); watchdog = nil
             requestID = nil
-            let text = (event["text"] as? String) ?? ""
+            let recognized = (event["text"] as? String) ?? ""
+            let text = studio.developer && event["mode"] as? String == "dictation" && recognized == event["raw"] as? String
+                ? Studio.developerText(recognized) : recognized
             let raw = (event["raw"] as? String) ?? ""
             let mode = (event["mode"] as? String) ?? ""
             let warning = (event["warning"] as? String) ?? ""
@@ -1282,6 +1367,15 @@ final class AppCoordinator {
                     : "No speech detected. Move closer to the microphone and try again.")
                 return
             }
+            if !capture.isEmpty && !practicing {
+                let error = studioAction(capture, studio.appending(text, to: capture))
+                guard error.isEmpty else { failRequest(error); return }
+                cleanupAudio()
+                transcript = text
+                rawTranscript = raw
+                setPhase("ready", "Added to Studio · " + capture)
+                return
+            }
             deliveryToken += 1
             let delivery = deliveryToken
             let followed = (event["instructions"] as? NSNumber)?.intValue ?? 0
@@ -1295,6 +1389,7 @@ final class AppCoordinator {
                 if self.autoPaste && !self.accessibilityAllowed {
                     self.notice = "Enable Dictait in Privacy & Security → Accessibility to paste automatically. Your text is on the clipboard."
                 }
+                if outcome == "pasted", mode == "dictation", !self.practicing { self.observeEdit(text) }
                 let done = mode == "edit" ? "Replaced." : followed > 0 ? "Pasted, following your instruction\(followed > 1 ? "s" : "")." : "Pasted."
                 let msg = outcome == "pasted" ? "\(done) \(self.shortcutName) to dictate again."
                     : outcome == "no-target" ? "Copied. No text box is focused, so press Command–V where you want it."

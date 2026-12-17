@@ -17,11 +17,12 @@ const SettingsView = lazy(() => import('./views/Settings').then((m) => ({ defaul
 const VocabularyView = lazy(() => import('./views/Vocabulary').then((m) => ({ default: m.VocabularyView })))
 const SnippetsView = lazy(() => import('./views/Snippets').then((m) => ({ default: m.SnippetsView })))
 const SetupView = lazy(() => import('./views/Setup').then((m) => ({ default: m.SetupView })))
+const StudioView = lazy(() => import('./views/Studio').then((m) => ({ default: m.StudioView })))
 const PracticeView = lazy(() => import('./views/Practice').then((m) => ({ default: m.PracticeView })))
 
-const titles: Record<Section, string> = { notes: 'Notes', graph: 'Graph', vocabulary: 'Vocabulary', snippets: 'Snippets', settings: 'Settings', practice: 'Practice' }
+const titles: Record<Section, string> = { notes: 'Notes', graph: 'Graph', vocabulary: 'Vocabulary', snippets: 'Snippets', settings: 'Settings', practice: 'Practice', studio: 'Studio' }
 const placeholders: Partial<Record<Section, string>> = { notes: 'Search your dictations', graph: 'Find a term or note', vocabulary: 'Find a word', snippets: 'Find a snippet' }
-const order: Section[] = ['notes', 'graph', 'vocabulary', 'snippets', 'settings', 'practice']
+const order: Section[] = ['notes', 'graph', 'vocabulary', 'snippets', 'settings', 'practice', 'studio']
 
 function initialSection(): Section {
   const value = new URLSearchParams(location.search).get('section')?.toLowerCase()
@@ -83,6 +84,7 @@ export function App() {
       case 'vocabulary': return state ? `${state.vocabulary.length} personal ${state.vocabulary.length === 1 ? 'word' : 'words'} · ${state.rememberedTerms} learned` : ''
       case 'snippets': return 'Say a short phrase, get the exact text you saved.'
       case 'settings': return 'Private by design. Everything runs on this Mac.'
+      case 'studio': return 'Collect dictations, compose a prompt and customize how Dictait listens.'
       case 'practice': return 'Get comfortable with dictation, one sentence at a time.'
     }
   })()
@@ -109,7 +111,7 @@ export function App() {
               </div>
               <div className="header-actions">
                 {placeholders[section] && <SearchField ref={searchInput} value={search} onChange={setSearch} placeholder={placeholders[section]!} />}
-                {!['settings', 'practice', 'snippets'].includes(section) && (
+                {!['settings', 'practice', 'snippets', 'studio'].includes(section) && (
                   <button type="button" className="icon-btn" onClick={archive.reload} aria-label="Refresh" title="Refresh local notes"><RefreshCw size={14} strokeWidth={2} /></button>
                 )}
               </div>
@@ -128,6 +130,7 @@ export function App() {
                   )}
                   {section === 'vocabulary' && state && <VocabularyView vocabulary={state.vocabulary} search={search} />}
                   {section === 'snippets' && state && <SnippetsView snippets={state.snippets} search={search} />}
+                  {section === 'studio' && state?.studio && <StudioView studio={state.studio} vocabulary={state.vocabulary} />}
                   {section === 'settings' && state && <SettingsView state={state} onPractice={() => go('practice')} />}
                   {section === 'practice' && state && <PracticeView state={state} />}
                 </Suspense>
