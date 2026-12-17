@@ -1,9 +1,9 @@
 name: Linux desktop
 on:
   push:
-    paths: ['voice_shortcuts/**', 'voice_*.py', 'windows/tests/**', 'requirements.txt', '*.sh', '.github/workflows/linux.yml']
+    paths: ['voice_shortcuts/**', 'voice_*.py', 'windows/tests/**', 'requirements.txt', '*.sh', '.github/scripts/linux-audio.sh', '.github/workflows/linux.yml']
   pull_request:
-    paths: ['voice_shortcuts/**', 'voice_*.py', 'windows/tests/**', 'requirements.txt', '*.sh', '.github/workflows/linux.yml']
+    paths: ['voice_shortcuts/**', 'voice_*.py', 'windows/tests/**', 'requirements.txt', '*.sh', '.github/scripts/linux-audio.sh', '.github/workflows/linux.yml']
   workflow_dispatch:
 permissions:
   contents: read
@@ -15,7 +15,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: sudo apt-get update && sudo apt-get install -y libportaudio2 xvfb xauth python3-pyatspi
+      - run: sudo apt-get update && sudo apt-get install -y libportaudio2 pulseaudio pulseaudio-utils xvfb xauth python3-pyatspi
       - run: python -m pip install -r requirements.txt
+      - run: bash .github/scripts/linux-audio.sh
       - run: xvfb-run -a python voice_shortcut.py --self-test
       - run: xvfb-run -a python -m unittest discover -s windows/tests -v

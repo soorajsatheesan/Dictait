@@ -86,12 +86,13 @@ jobs:
           VERSION: ${{ needs.version.outputs.value }}
         run: |
           sudo apt-get update
-          sudo apt-get install -y libportaudio2 xvfb xauth python3-pyatspi
+          sudo apt-get install -y libportaudio2 pulseaudio pulseaudio-utils xvfb xauth python3-pyatspi
           tar -xzf "dist/release/Dictait-$VERSION-linux.tar.gz" -C "$RUNNER_TEMP"
           cd "$RUNNER_TEMP/dictait-linux"
           test -x run_super_i.sh
           test -x enable-autostart.sh
           python -m pip install -r requirements.txt
+          bash "$GITHUB_WORKSPACE/.github/scripts/linux-audio.sh"
           xvfb-run -a python voice_shortcut.py --self-test
           PYTHONPATH="$PWD:$GITHUB_WORKSPACE" xvfb-run -a python -m unittest discover -s "$GITHUB_WORKSPACE/windows/tests" -v
       - name: Verify all platform files and write checksums
