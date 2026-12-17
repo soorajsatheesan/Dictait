@@ -68,7 +68,7 @@ export function Sidebar({ section, onNavigate, state, counts }: {
 
 function StatusLine({ state }: { state: AppState }) {
   const copy = phaseCopy[state.phase]
-  const model = state.settings.backend === 'whisper' ? 'Whisper Turbo' : 'Parakeet'
+  const model = { whisper: 'Whisper Turbo', 'whisper-large': 'Whisper Large', parakeet: 'Parakeet Unified' }[state.settings.backend]
   return (
     <div className="status-line">
       <AnimatePresence mode="popLayout" initial={false}>

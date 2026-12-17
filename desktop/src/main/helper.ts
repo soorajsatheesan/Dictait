@@ -1,10 +1,10 @@
 import { execFileSync, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { EventEmitter } from 'node:events'
-import { closeSync, mkdirSync, openSync, statSync, unlinkSync } from 'node:fs'
+import { closeSync, existsSync, mkdirSync, openSync, statSync, unlinkSync } from 'node:fs'
 import { join } from 'node:path'
 import { paths, SUPPORT } from './paths'
 import type { ModifierKey } from '@shared/shortcuts'
-import type { Destination } from '@shared/types'
+import type { Destination, HudState } from '@shared/types'
 
 export interface FocusInfo {
   app: string
@@ -13,17 +13,28 @@ export interface FocusInfo {
   before: string
   selected: string
   secure?: boolean
-  /** The focused window's title, which tells a browser's Gmail from its ChatGPT. Never saved. */
   window: string
-  /** Browser page URL when inside an AXWebArea, for URL-aware Power Modes. Never saved. */
   url?: string
-  /** Active file/project path from AXDocument when inside an IDE/editor. Never saved. */
   document?: string
 }
 
-/** Delivery into the field that has focus when the text is ready. */
+export interface NativeScreen {
+  x: number
+  y: number
+  width: number
+  height: number
+  notchWidth: number
+  notchHeight: number
+  menuBarHeight: number
+}
+
+export interface HelperCapabilities {
+  nativeHud: boolean
+  nativeRecorder: boolean
+  nativeSound: boolean
+}
+
 export type Delivery = 'pasted' | 'no-target' | 'untrusted' | 'failed'
-/** Replacing the last insertion: done, edited since (so left alone), or no longer there. */
 export type Replacement = 'replaced' | 'changed' | 'gone' | 'untrusted' | 'failed'
 
 export interface InputDevice {
@@ -34,22 +45,20 @@ export interface InputDevice {
 
 export type HotKeySpec = {
   name: string
-  /** macOS virtual key code, e.g. 49 for Space. */
   code: number
   modifiers: ('control' | 'option' | 'shift' | 'command')[]
 } | {
   name: string
-  /** A modifier used on its own; the helper reports it like a chord's press and release. */
   modifierKey: ModifierKey
   holdMs: number
 }
 
-/** How to undo a media change: returned by the helper and sent back unchanged. */
 export type MediaHold = Record<string, unknown>
 
 /**
- * The persistent native companion (native/helper.swift): shortcuts with press and release,
- * the focused text field, ⌘V, and microphones. Restarts itself if it ever exits.
+ * The persistent native companion (desktop/native/{main,helper,hud,recorder}.swift):
+ * global shortcuts, focused text field, ⌘V, CoreAudio input cache, NSSound cues,
+ * native NSPanel HUD, and AVAudioEngine microphone capture.
  */
 export class NativeHelper extends EventEmitter {
   lastDeliveryDestination: Destination | null = null
@@ -60,6 +69,15 @@ export class NativeHelper extends EventEmitter {
   private hotkeys: HotKeySpec[] = []
   private stopped = false
   private restarts = 0
+  private iconCache = new Map<string, string>()
+
+  get isRunning(): boolean {
+    return Boolean(this.child && this.child.exitCode === null && this.child.stdin.writable)
+  }
+
+  get binaryExists(): boolean {
+    try { return existsSync(paths.helper) } catch { return false }
+  }
 
   start(): void {
     if (this.child || this.stopped) return
@@ -98,6 +116,7 @@ export class NativeHelper extends EventEmitter {
   private exited(child: ChildProcessWithoutNullStreams): void {
     if (this.child !== child) return
     this.child = null
+    this.iconCache.clear()
     for (const [, waiter] of this.pending) { clearTimeout(waiter.timer); waiter.resolve({}) }
     this.pending.clear()
     this.emit('disconnected')
@@ -107,11 +126,25 @@ export class NativeHelper extends EventEmitter {
   }
 
   private receive(message: Record<string, unknown>): void {
-    if (message.event === 'hotkey') {
-      // A lone modifier that turned out to be part of a shortcut such as ⌘C.
+    const event = message.event
+    if (event === 'hotkey') {
       if (message.state === 'cancel') { this.emit('hotkey-cancel', String(message.name)); return }
       this.emit('hotkey', String(message.name), message.state === 'down', parseFocus(message.focus),
         typeof message.at === 'number' ? message.at : Date.now())
+      return
+    }
+    if (event === 'recorder-level') {
+      if (typeof message.level === 'number' && Number.isFinite(message.level)) this.emit('recorder-level', message.level)
+      return
+    }
+    if (event === 'recorder-piece') {
+      if (typeof message.path === 'string') {
+        this.emit('recorder-piece', message.path, Number(message.bytes) || 0, Number(message.index) || 0)
+      }
+      return
+    }
+    if (event === 'recorder-ended') {
+      this.emit('recorder-ended')
       return
     }
     const waiter = this.pending.get(Number(message.id))
@@ -121,7 +154,15 @@ export class NativeHelper extends EventEmitter {
     waiter.resolve(message)
   }
 
-  /** Resolves with the reply, or an empty object if the helper is unavailable or slow. */
+  /** Fire-and-forget notification when no reply is expected. */
+  notify(cmd: string, extra: Record<string, unknown> = {}): boolean {
+    this.start()
+    const child = this.child
+    if (!child || !child.stdin.writable) return false
+    child.stdin.write(JSON.stringify({ cmd, ...extra }) + '\n')
+    return true
+  }
+
   request(cmd: string, extra: Record<string, unknown> = {}, timeout = 1000): Promise<Record<string, unknown>> {
     this.start()
     const child = this.child
@@ -134,21 +175,71 @@ export class NativeHelper extends EventEmitter {
     })
   }
 
+  async capabilities(): Promise<HelperCapabilities> {
+    const reply = await this.request('capabilities', {}, 1500)
+    return {
+      nativeHud: reply.nativeHud === true,
+      nativeRecorder: reply.nativeRecorder === true,
+      nativeSound: reply.nativeSound === true
+    }
+  }
+
+  async screens(): Promise<NativeScreen[]> {
+    const reply = await this.request('screens', {}, 1500)
+    return Array.isArray(reply.screens) ? (reply.screens as NativeScreen[]) : []
+  }
+
+  playSound(name: string): boolean {
+    if (!this.isRunning) return false
+    return this.notify('sound', { name })
+  }
+
+  hudUpdate(state: HudState, display?: { x: number; y: number; width: number; height: number }): boolean {
+    return this.notify('hud-update', display
+      ? { state, displayX: display.x, displayY: display.y, displayW: display.width, displayH: display.height }
+      : { state })
+  }
+
+  hudHide(): boolean {
+    return this.isRunning ? this.notify('hud-hide') : false
+  }
+
+  hudReapply(): boolean {
+    return this.isRunning ? this.notify('hud-reapply') : false
+  }
+
+  async recorderStart(options: { device?: string | null; monitor?: boolean; session: string; pendingDir: string }): Promise<{ ok: boolean; device?: string; error?: string }> {
+    const reply = await this.request('recorder-start', options, 5000)
+    if (reply.ok === true) return { ok: true, device: typeof reply.device === 'string' ? reply.device : '' }
+    return { ok: false, error: typeof reply.error === 'string' ? reply.error : 'The microphone did not respond. Try again.' }
+  }
+
+  async recorderStop(): Promise<{ path: string | null; bytes: number; pieces: number }> {
+    const reply = await this.request('recorder-stop', {}, 5000)
+    return {
+      path: typeof reply.path === 'string' ? reply.path : null,
+      bytes: Number(reply.bytes) || 0,
+      pieces: Number(reply.pieces) || 0
+    }
+  }
+
+  recorderCancel(): void {
+    if (this.isRunning) this.notify('recorder-cancel')
+  }
+
   async registerHotkeys(keys: HotKeySpec[]): Promise<Record<string, boolean>> {
     this.hotkeys = keys
     const reply = await this.request('hotkeys', { keys }, 2000)
     return (reply.registered as Record<string, boolean>) ?? {}
   }
 
-  /** Context for recognition and voice edits; it does not set a delivery destination. */
   async focus(): Promise<FocusInfo | null> {
     return parseFocus(await this.request('focus', {}, 2500))
   }
 
-  /** Inserts into the current focus without activating apps or restoring an earlier cursor. */
   async deliver(text: string): Promise<Delivery> {
     const reply = await this.request('deliver', { text }, 4000)
-    this.lastDeliveryDestination = parseDestination(reply.destination)
+    this.lastDeliveryDestination = this.parseDestination(reply.destination)
     const outcome = reply.outcome
     return typeof outcome === 'string' ? outcome as Delivery : 'failed'
   }
@@ -159,14 +250,13 @@ export class NativeHelper extends EventEmitter {
     return {
       bounds: bounds && ['x', 'y', 'width', 'height'].every((key) => Number.isFinite(bounds[key]))
         ? { x: bounds.x, y: bounds.y, width: bounds.width, height: bounds.height } : null,
-      destination: parseDestination(reply.destination)
+      destination: this.parseDestination(reply.destination)
     }
   }
 
-  /** Swaps Dictait's last insertion, still reading `expected`, for the clipboard. */
   async replaceLast(expected: string, text: string): Promise<Replacement> {
     const reply = await this.request('replace-last', { expected, text }, 8000)
-    this.lastDeliveryDestination = parseDestination(reply.destination)
+    this.lastDeliveryDestination = this.parseDestination(reply.destination)
     const outcome = reply.outcome
     return typeof outcome === 'string' ? outcome as Replacement : 'gone'
   }
@@ -176,7 +266,6 @@ export class NativeHelper extends EventEmitter {
     return Array.isArray(reply.devices) ? (reply.devices as InputDevice[]) : []
   }
 
-  /** Lowers the volume or pauses media; resolves with how to undo it, or null if nothing changed. */
   async media(action: 'duck' | 'pause'): Promise<MediaHold | null> {
     const reply = await this.request('media', { action }, action === 'pause' ? 4000 : 2000)
     return reply.ok === true && reply.hold && typeof reply.hold === 'object' ? reply.hold as MediaHold : null
@@ -186,7 +275,6 @@ export class NativeHelper extends EventEmitter {
     return (await this.request('media', hold, 3000)).ok === true
   }
 
-  /** While quitting, when the serving helper is about to stop. */
   releaseMediaNow(hold: MediaHold): void {
     try { execFileSync(paths.helper, ['media', JSON.stringify(hold)], { timeout: 3000, stdio: 'ignore' }) } catch { /* best effort */ }
   }
@@ -197,14 +285,27 @@ export class NativeHelper extends EventEmitter {
     this.child?.kill()
     this.child = null
   }
-}
 
-function parseDestination(value: unknown): Destination | null {
-  if (!value || typeof value !== 'object') return null
-  const info = value as Record<string, unknown>
-  if (typeof info.appName !== 'string' || !info.appName) return null
-  return { app: String(info.app ?? ''), appName: info.appName, icon: typeof info.icon === 'string' ? info.icon : '',
-    editable: typeof info.editable === 'boolean' ? info.editable : null }
+  private parseDestination(value: unknown): Destination | null {
+    if (!value || typeof value !== 'object') return null
+    const info = value as Record<string, unknown>
+    if (typeof info.appName !== 'string' || !info.appName) return null
+    const app = String(info.app ?? '')
+    let icon = ''
+    if (info.iconUnchanged === true && app) {
+      icon = this.iconCache.get(app) ?? ''
+    } else if (typeof info.icon === 'string' && info.icon) {
+      icon = info.icon
+      if (app) {
+        if (this.iconCache.size >= 64) {
+          const oldest = this.iconCache.keys().next().value
+          if (oldest !== undefined) this.iconCache.delete(oldest)
+        }
+        this.iconCache.set(app, icon)
+      }
+    }
+    return { app, appName: info.appName, icon, editable: typeof info.editable === 'boolean' ? info.editable : null }
+  }
 }
 
 function parseFocus(value: unknown): FocusInfo | null {

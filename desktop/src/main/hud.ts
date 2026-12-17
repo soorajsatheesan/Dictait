@@ -3,22 +3,26 @@ import { execFile } from 'node:child_process'
 import { join } from 'node:path'
 import { DEFAULT_SHORTCUTS, shortcutKeys, type Shortcuts } from '@shared/shortcuts'
 import type { HudKind, HudScreen, HudState, RecorderCommand, RecorderOptions } from '@shared/types'
-import type { Coordinator, RecorderBridge } from './coordinator'
+import type { Coordinator, RecorderBridge, RecorderStopResult } from './coordinator'
+import type { NativeScreen } from './helper'
 import { paths } from './paths'
+import { PENDING } from './recovery'
 
 /** Transparent canvas the island morphs inside; it never takes clicks or focus. */
 export const HUD_SIZE = { width: 520, height: 180 }
 
-interface NativeScreen { x: number; y: number; width: number; height: number; notchWidth: number; notchHeight: number; menuBarHeight: number }
-
 /**
  * The recording indicator: a black island that grows out of the camera notch
- * (or the top edge on displays without one). It must never move the text cursor.
+ * (or the top edge on displays without one). Prefers the native Swift NSPanel +
+ * AVAudioEngine inside dictait-helper (zero Electron renderer/GPU/AudioService when idle),
+ * falling back to an Electron BrowserWindow when unavailable or in preview/test mode.
  */
 export class RecordingHUD implements RecorderBridge {
   private window: BrowserWindow | null = null
   private ready: Promise<void> | null = null
   private rendererReady: (() => void) | null = null
+  private nativeReady = false
+  private nativeChecked = false
   private tracking: NodeJS.Timeout | null = null
   private positioning = false
   private dismissal: NodeJS.Timeout | null = null
@@ -28,6 +32,8 @@ export class RecordingHUD implements RecorderBridge {
   private reveal: NodeJS.Timeout | null = null
   private nextRequest = 0
   private screens: NativeScreen[] = []
+  private currentDisplay: { x: number; y: number; width: number; height: number } | undefined
+  private lastSentKey = ''
   private custom: { kind: HudKind; title: string; detail: string } | null = null
   private state: HudState = {
     visible: false, kind: 'info', title: '', detail: '', startedAt: null, screen: { hasNotch: false, notchWidth: 0, notchHeight: 0 },
@@ -44,6 +50,7 @@ export class RecordingHUD implements RecorderBridge {
     }
     onIpc('hud:ready', (event: Electron.IpcMainEvent) => {
       if (event.sender !== this.window?.webContents) return
+      this.lastSentKey = ''
       this.send()
       this.rendererReady?.()
       this.rendererReady = null
@@ -53,7 +60,6 @@ export class RecordingHUD implements RecorderBridge {
       if (this.retract) { clearTimeout(this.retract); this.retract = null }
       this.window?.hide()
     })
-    // Live words, tips and the hold state change while the phase stays the same.
     const onLive = () => { if (this.visible && !this.custom) this.send() }
     model.on('live', onLive)
     this.cleanups.push(() => model.removeListener?.('live', onLive))
@@ -70,6 +76,22 @@ export class RecordingHUD implements RecorderBridge {
     onIpc('recorder:level', (event: Electron.IpcMainEvent, level: number) => {
       if (event.sender === this.window?.webContents && Number.isFinite(level)) this.model.acceptLevel(level)
     })
+
+    const helper = model.helper
+    if (helper && typeof helper.on === 'function') {
+      const onLevel = (level: number) => { if (this.useNative) this.model.acceptLevel(level) }
+      const onPiece = (filePath: string, bytes: number, index: number) => { if (this.useNative) this.model.pieceFile(filePath, bytes, index) }
+      const onEnded = () => { if (this.useNative) this.model.microphoneEnded() }
+      helper.on('recorder-level', onLevel)
+      helper.on('recorder-piece', onPiece)
+      helper.on('recorder-ended', onEnded)
+      this.cleanups.push(
+        () => helper.removeListener?.('recorder-level', onLevel),
+        () => helper.removeListener?.('recorder-piece', onPiece),
+        () => helper.removeListener?.('recorder-ended', onEnded)
+      )
+    }
+
     const refresh = () => this.loadScreens()
     screen.on('display-added', refresh)
     screen.on('display-removed', refresh)
@@ -82,9 +104,34 @@ export class RecordingHUD implements RecorderBridge {
     this.loadScreens()
   }
 
-  /** Create the renderer early so the microphone opens instantly on the first shortcut. */
+  private get useNative(): boolean {
+    return !this.window && this.nativeReady && process.env.DICTAIT_ELECTRON_HUD !== '1'
+  }
+
+  /** Probe native helper HUD/recorder first; create the Electron BrowserWindow only as fallback. */
   prepare(): Promise<void> {
     if (this.ready) return this.ready
+    if (!this.window && !this.nativeChecked && process.env.DICTAIT_ELECTRON_HUD !== '1' && this.model.helper?.binaryExists && typeof this.model.helper?.capabilities === 'function') {
+      this.ready = this.model.helper.capabilities().then((caps) => {
+        this.nativeChecked = true
+        if (caps.nativeHud && caps.nativeRecorder) {
+          this.nativeReady = true
+          this.lastSentKey = ''
+          if (this.visible) this.send()
+          return
+        }
+        return this.prepareElectron()
+      }).catch(() => {
+        this.nativeChecked = true
+        return this.prepareElectron()
+      })
+      return this.ready
+    }
+    return this.prepareElectron()
+  }
+
+  private prepareElectron(): Promise<void> {
+    if (this.window && this.ready) return this.ready
     const window = new BrowserWindow({
       ...HUD_SIZE, show: false, type: 'panel', frame: false, transparent: true, backgroundColor: '#00000000',
       hasShadow: false, resizable: false, movable: false, minimizable: false, maximizable: false, fullscreenable: false,
@@ -96,15 +143,17 @@ export class RecordingHUD implements RecorderBridge {
     window.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true, skipTransformProcessType: true })
     window.setContentProtection(false)
     this.window = window
-    // Wait for the React subscriber, rather than losing the first state before it mounts.
     this.ready = new Promise((resolve) => { this.rendererReady = resolve })
     if (this.rendererURL) void window.loadURL(`${this.rendererURL}/hud.html`)
     else void window.loadFile(join(this.rendererDir, 'hud.html'))
     return this.ready
   }
 
-  /** Re-assert cross-Space / fullscreen-auxiliary behavior after activation-policy changes. */
   reapplyWorkspacePolicy(): void {
+    if (this.useNative) {
+      this.model.helper.hudReapply?.()
+      return
+    }
     const window = this.window
     if (!window || window.isDestroyed()) return
     window.setVisibleOnAllWorkspaces(false, { skipTransformProcessType: true })
@@ -114,7 +163,6 @@ export class RecordingHUD implements RecorderBridge {
 
   get isVisible(): boolean { return this.visible }
 
-  /** Show a brief standalone message in the island (e.g., shortcut feedback when window is closed). */
   notify(title: string, detail: string, kind: HudKind = 'info', duration = 3500): void {
     if (['recording', 'transcribing', 'cleaning', 'requestingMicrophone'].includes(this.model.state.phase)) return
     if (this.dismissal) clearTimeout(this.dismissal)
@@ -199,20 +247,24 @@ export class RecordingHUD implements RecorderBridge {
   }
 
   private show(): void {
-    const window = this.window
-    if (!window) { void this.prepare().then(() => this.show()); return }
+    if (!this.useNative && !this.window) {
+      void this.prepare().then(() => { if (this.visible || this.custom) this.show() })
+      // If prepare() is still pending, mark visible so once ready it displays immediately.
+      if (['recording', 'requestingMicrophone', 'transcribing', 'cleaning', 'preparing'].includes(this.model.state.phase) || this.custom) {
+        this.visible = true
+      }
+      return
+    }
     if (this.retract) { clearTimeout(this.retract); this.retract = null }
     if (!this.visible) {
-      // Detach from any previous Space if a retract animation had not yet called hide().
-      if (window.isVisible()) window.hide()
-      // Cycle collection behavior so macOS joins the active Space/fullscreen Space reliably
-      // even after activation-policy transitions by the main window.
-      window.setVisibleOnAllWorkspaces(false, { skipTransformProcessType: true })
-      window.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true, skipTransformProcessType: true })
-      window.setAlwaysOnTop(true, 'screen-saver', 1)
       this.place(screen.getDisplayNearestPoint(screen.getCursorScreenPoint()))
-      // Show without activating or calling moveTop(), which can pull Space ownership on macOS.
-      window.showInactive()
+      if (!this.useNative && this.window) {
+        if (this.window.isVisible()) this.window.hide()
+        this.window.setVisibleOnAllWorkspaces(false, { skipTransformProcessType: true })
+        this.window.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true, skipTransformProcessType: true })
+        this.window.setAlwaysOnTop(true, 'screen-saver', 1)
+        this.window.showInactive()
+      }
     }
     this.visible = true
     if (!this.tracking) this.tracking = setInterval(() => void this.followFocus(), 400)
@@ -223,9 +275,11 @@ export class RecordingHUD implements RecorderBridge {
   private place(display: Display): void {
     this.state.screen = this.describe(display)
     const { bounds } = display
+    this.currentDisplay = { x: Math.round(bounds.x), y: Math.round(bounds.y), width: Math.round(bounds.width), height: Math.round(bounds.height) }
+    if (this.useNative || !this.window) return
     const next = { x: Math.round(bounds.x + (bounds.width - HUD_SIZE.width) / 2), y: Math.round(bounds.y), ...HUD_SIZE }
-    const previous = this.window?.getBounds()
-    if (!previous || previous.x !== next.x || previous.y !== next.y) this.window?.setBounds(next)
+    const previous = this.window.getBounds()
+    if (!previous || previous.x !== next.x || previous.y !== next.y) this.window.setBounds(next)
   }
 
   private async followFocus(): Promise<void> {
@@ -241,7 +295,7 @@ export class RecordingHUD implements RecorderBridge {
         this.place(screen.getDisplayNearestPoint(screen.getCursorScreenPoint()))
       }
       if (['recording', 'transcribing', 'cleaning'].includes(this.model.state.phase)) this.model.setDestination(destination)
-      if (this.window && !this.window.isDestroyed() && !this.window.isVisible()) {
+      if (!this.useNative && this.window && !this.window.isDestroyed() && !this.window.isVisible()) {
         this.window.showInactive()
       }
       this.send()
@@ -259,24 +313,50 @@ export class RecordingHUD implements RecorderBridge {
     this.visible = false
     if (this.tracking) clearInterval(this.tracking)
     this.tracking = null
-    this.send() // The renderer retracts the island, then reports hud:hidden.
-    // Safety net if the retract animation never reports back.
+    this.lastSentKey = ''
+    if (this.useNative) {
+      this.model.helper.hudHide?.()
+      return
+    }
+    this.send()
     this.retract = setTimeout(() => { if (!this.visible) this.window?.hide() }, 1500)
   }
 
   private send(): void {
-    if (!this.window || this.window.isDestroyed()) return
+    if (!this.useNative && (!this.window || this.window.isDestroyed())) return
     if (this.processingAt !== null && Date.now() - this.processingAt < 180 && this.visible) return
     const content = this.content()
     const { live, note, holding, holdStartedAt, editing, microphone, micQuiet, destination, deliveredTo } = this.model.live
     const translating = this.model.live.translating === true
+    const dest = this.model.state.phase === 'ready' ? deliveredTo : destination
     this.state = { ...this.state, ...content, visible: this.visible, startedAt: this.model.state.recordingStartedAt, live, note, holding, holdStartedAt, editing,
-      translating, microphone, micQuiet, destination: this.model.state.phase === 'ready' ? deliveredTo : destination,
+      translating, microphone, micQuiet, destination: dest,
       shortcut: shortcutKeys(this.shortcuts[translating ? 'translate' : 'dictate']).join(' ') }
-    this.window.webContents.send('hud', this.state)
+    const key = JSON.stringify([this.state.visible, this.state.kind, this.state.title, this.state.detail, this.state.startedAt, this.state.screen,
+      this.state.live, this.state.note, this.state.holding, this.state.holdStartedAt, this.state.editing, this.state.translating,
+      this.state.microphone, this.state.micQuiet, this.state.shortcut, dest?.app, dest?.appName, dest?.editable, this.currentDisplay])
+    if (key === this.lastSentKey) return
+    if (this.useNative) {
+      this.lastSentKey = key
+      this.model.helper.hudUpdate?.(this.state, this.currentDisplay)
+    } else if (this.window) {
+      this.lastSentKey = key
+      this.window.webContents.send('hud', this.state)
+    }
   }
 
   private loadScreens(): void {
+    if (typeof this.model.helper?.screens === 'function' && this.model.helper.binaryExists) {
+      void this.model.helper.screens().then((list) => {
+        if (!list.length) return
+        this.screens = list
+        if (this.visible) {
+          this.place(screen.getDisplayNearestPoint(screen.getCursorScreenPoint()))
+          this.send()
+        }
+      }).catch(() => { /* keep previous geometry */ })
+      return
+    }
     execFile(paths.helper, ['screens'], { timeout: 2000 }, (error, stdout) => {
       if (error) return
       try {
@@ -285,7 +365,7 @@ export class RecordingHUD implements RecorderBridge {
           this.place(screen.getDisplayNearestPoint(screen.getCursorScreenPoint()))
           this.send()
         }
-      } catch { /* keep the previous geometry */ }
+      } catch { /* keep previous geometry */ }
     })
   }
 
@@ -295,13 +375,12 @@ export class RecordingHUD implements RecorderBridge {
       Math.abs(item.x - bounds.x) < 2 && Math.abs(item.y - bounds.y) < 2 &&
       Math.abs(item.width - bounds.width) < 2 && Math.abs(item.height - bounds.height) < 2)
     if (native && native.notchWidth > 0) return { hasNotch: true, notchWidth: native.notchWidth, notchHeight: native.notchHeight }
-    // Without the helper, a tall menu bar on the built-in display implies a notch.
     const menuBar = display.workArea.y - bounds.y
     if (!native && display.internal && menuBar >= 32) return { hasNotch: true, notchWidth: 185, notchHeight: menuBar }
     return { hasNotch: false, notchWidth: 0, notchHeight: 0 }
   }
 
-  // RecorderBridge: capture runs in the indicator's renderer with Web Audio.
+  // RecorderBridge: native AVAudioEngine when available, else Web Audio inside the indicator's renderer.
   private command(command: RecorderCommand, options?: RecorderOptions): void {
     this.window?.webContents.send('recorder', command, options)
   }
@@ -330,15 +409,36 @@ export class RecordingHUD implements RecorderBridge {
 
   async start(options: RecorderOptions): Promise<void> {
     await this.prepare()
+    if (this.useNative) {
+      const result = await this.model.helper.recorderStart({
+        device: options.device ?? null,
+        monitor: Boolean(options.monitor),
+        session: options.session ?? 'mic',
+        pendingDir: PENDING
+      })
+      if (result.ok) {
+        this.model.setMicrophoneDevice(result.device ?? '')
+        return
+      }
+      throw new Error(result.error ?? 'Could not start the microphone.')
+    }
     await this.request<void>('start', 'start', 5000, options)
   }
 
-  async stop(): Promise<Buffer | null> {
+  async stop(): Promise<RecorderStopResult> {
+    if (this.useNative) {
+      const result = await this.model.helper.recorderStop()
+      return result.path ? { path: result.path, bytes: result.bytes } : null
+    }
     if (!this.window) return null
     return this.request<Buffer | null>('stop', 'stop', 5000)
   }
 
   cancel(): void {
+    if (this.useNative) {
+      this.model.helper.recorderCancel()
+      return
+    }
     const pending = this.pending.get('start')
     if (pending) { clearTimeout(pending.timer); this.pending.delete('start'); pending.reject(new Error('Cancelled.')) }
     this.command('cancel')
@@ -353,6 +453,10 @@ export class RecordingHUD implements RecorderBridge {
     this.pending.clear()
     for (const off of this.cleanups) off()
     this.cleanups = []
+    if (this.useNative) {
+      this.model.helper.recorderCancel?.()
+      this.model.helper.hudHide?.()
+    }
     this.window?.destroy()
     this.window = null
   }

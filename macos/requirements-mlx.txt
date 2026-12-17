@@ -1,0 +1,3 @@
+# Optional Apple Silicon MLX backend (Whisper multilingual + Qwen local grammar cleanup).
+mlx-whisper==0.4.3
+mlx-lm==0.32.0

@@ -10,7 +10,7 @@ import { SUPPORT } from './paths'
  */
 export const RECOVERY = join(SUPPORT, 'Recovery')
 /** Audio of the dictation in progress. Anything still here at launch was interrupted. */
-const PENDING = join(RECOVERY, 'pending')
+export const PENDING = join(RECOVERY, 'pending')
 const KEEP = 20
 const MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000
 const BYTES_PER_SECOND = 32_000

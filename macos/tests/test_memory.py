@@ -154,6 +154,31 @@ class MemoryTests(unittest.TestCase):
         for noisy in ("Accuracy", "Settings", "bullet points", "login page"):
             self.assertNotIn(noisy, words)
 
+    def test_sorted_word_list_and_common_parity(self):
+        import memory as mem
+        import re
+        from pathlib import Path
+        buf = bytearray(b"apple\ncherry\nzeta")
+        mem._insert_sorted_word(buf, b"banana")
+        mem._insert_sorted_word(buf, b"aardvark")
+        mem._insert_sorted_word(buf, b"zztop")
+        self.assertEqual(bytes(buf), b"aardvark\napple\nbanana\ncherry\nzeta\nzztop")
+        wl = mem._SortedWordList(bytes(buf))
+        for w in ("aardvark", "apple", "banana", "cherry", "zeta", "zztop"):
+            self.assertIn(w, wl)
+        for w in ("", "a", "apricot", "zzz", "Apple", "café"):
+            self.assertNotIn(w, wl)
+        archive_ts = Path(__file__).resolve().parents[2] / "desktop" / "src" / "main" / "archive.ts"
+        if archive_ts.exists():
+            m = re.search(r"const COMMON = new Set\(`([^`]+)`", archive_ts.read_text(encoding="utf-8"))
+            self.assertIsNotNone(m)
+            self.assertEqual(set(m.group(1).split()), mem.COMMON)
+        app_memory_swift = Path(__file__).resolve().parents[2] / "desktop" / "native" / "app_memory.swift"
+        if app_memory_swift.exists():
+            m = re.search(r'kCommonWords: Set<String> = Set\("""([^"]+)"""', app_memory_swift.read_text(encoding="utf-8"))
+            self.assertIsNotNone(m)
+            self.assertEqual(set(m.group(1).split()), mem.COMMON)
+
 
 if __name__ == "__main__":
     unittest.main()

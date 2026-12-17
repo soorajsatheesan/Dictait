@@ -100,3 +100,27 @@ test('resample downsamples 48 kHz audio cleanly to 16 kHz without distortion', (
     assert.ok(Math.abs(out[i] - 0.5) < 0.01, `unexpected DC gain ${out[i]} at ${i}`)
   }
 })
+
+test('resample handles tiny lengths and keeps high SNR across common sample rates', () => {
+  const module = { exports: {} }
+  vm.runInNewContext(code, { module, exports: module.exports })
+  const { resample } = module.exports
+  for (const len of [0, 1, 2, 7, 16]) {
+    const out = resample(new Float32Array(len), 48000, 16000)
+    assert.ok(ArrayBuffer.isView(out) && Number.isFinite(out[0] ?? 0))
+  }
+  for (const sr of [8000, 22050, 44100, 48000, 96000]) {
+    const input = new Float32Array(sr)
+    for (let i = 0; i < sr; i++) input[i] = Math.sin(2 * Math.PI * 440 * i / sr) * 0.7
+    const out = resample(input, sr, 16000)
+    assert.ok(Math.abs(out.length - 16000) <= 2)
+    let sig = 0, err = 0
+    for (let i = 200; i < out.length - 200; i++) {
+      const ref = Math.sin(2 * Math.PI * 440 * i / 16000) * 0.7
+      sig += ref * ref
+      err += (out[i] - ref) ** 2
+    }
+    const snr = 10 * Math.log10(sig / err)
+    assert.ok(snr > 35, `low SNR ${snr.toFixed(1)} dB at ${sr} Hz`)
+  }
+})

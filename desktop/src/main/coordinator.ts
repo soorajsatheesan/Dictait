@@ -2,7 +2,7 @@ import { app, clipboard, globalShortcut, shell, systemPreferences } from 'electr
 import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { EventEmitter } from 'node:events'
-import { mkdirSync, readdirSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readdirSync, statSync, writeFile, writeFileSync } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
 import {
   HOLD_TO_TALK_MS, MAX_DICTATION_SECONDS, SNIPPET_CHARS, SNIPPET_LIMIT, TRIGGER_CHARS, type AppState, type HistoryEntry, type Microphone,
@@ -13,7 +13,7 @@ import {
   ACTION_NAMES, checkShortcut, DEFAULT_SHORTCUTS, sameShortcut, shortcutAccelerator, shortcutKeys, shortcutName,
   type ShortcutAction, type Shortcuts
 } from '@shared/shortcuts'
-import { readArchive } from './archive'
+import { getMemoryStats, readArchive, saveNativeDictation } from './archive'
 import { NativeHelper, type FocusInfo, type HotKeySpec, type MediaHold, type Replacement } from './helper'
 import { loadPersonal, newID, savePersonal, type Personalization } from './personal'
 import { SUPPORT } from './paths'
@@ -23,10 +23,12 @@ import {
 import { loadSettings, saveSettings, type Stored } from './settings'
 import { ModelWorker, type WorkerEvent } from './worker'
 
-/** Audio capture lives in the indicator's renderer; the coordinator only drives it. */
+export type RecorderStopResult = Buffer | { path: string; bytes: number } | null
+
+/** Audio capture lives in native dictait-helper (or the indicator's renderer fallback). */
 export interface RecorderBridge {
   start(options: RecorderOptions): Promise<void>
-  stop(): Promise<Buffer | null>
+  stop(): Promise<RecorderStopResult>
   cancel(): void
 }
 
@@ -162,6 +164,9 @@ const FOLLOW_UP_MS = 2 * 60 * 1000
 export class Coordinator extends EventEmitter {
   stored: Stored = loadSettings()
   personal: Personalization = loadPersonal()
+  private personalMtime = -1
+  private diagTimer: NodeJS.Timeout | null = null
+  private archiveTimer: NodeJS.Timeout | null = null
   state: AppState
   readonly live: LiveState = { live: '', note: '', holding: false, holdStartedAt: null, editing: false, translating: false, appName: '',
     destination: null, deliveredTo: null, microphone: '', micQuiet: false }
@@ -319,19 +324,57 @@ export class Coordinator extends EventEmitter {
     this.emit('phase')
   }
 
-  private writeDiagnostics(): void {
-    // Local troubleshooting only: never include audio, dictated text or app destinations.
-    const values = {
-      accessibility_allowed: this.state.accessibilityAllowed, backend: this.stored.backend, cleanup_ready: this.cleanupAvailable,
-      launch_at_login: this.state.launchAtLogin, login_needs_approval: this.state.loginNeedsApproval,
-      memory_mode: this.stored.memoryMode, microphone_allowed: this.state.microphoneAllowed, phase: this.state.phase,
-      remembered_terms: this.state.rememberedTerms, shortcut_registered: this.state.shortcutRegistered,
-      correction_shortcut_registered: this.state.correctionShortcutRegistered, microphone_test_active: this.state.micTestActive
-    }
+  private get isLiteralParakeet(): boolean {
+    return this.stored.backend === 'parakeet' && !this.stored.cleanup && !this.stored.smartFormatting && !this.translating
+  }
+
+  private refreshPersonalIfChanged(): void {
     try {
-      mkdirSync(SUPPORT, { recursive: true })
-      writeFileSync(join(SUPPORT, 'status.json'), JSON.stringify(values, null, 2))
-    } catch { /* diagnostics are best effort */ }
+      const mtime = statSync(join(SUPPORT, 'personalization.json')).mtimeMs
+      if (mtime === this.personalMtime) return
+      this.personalMtime = mtime
+      this.personal = loadPersonal()
+    } catch {
+      this.personalMtime = -1
+      this.personal = loadPersonal()
+    }
+  }
+
+  private scheduleArchiveRefresh(): void {
+    if (this.archiveTimer) clearTimeout(this.archiveTimer)
+    this.archiveTimer = setTimeout(() => {
+      this.archiveTimer = null
+      this.emit('archive')
+    }, 150)
+    this.archiveTimer.unref?.()
+  }
+
+  private playCue(name: string): void {
+    if (!this.stored.feedbackSounds) return
+    if (this.helper.playSound?.(name)) return
+    playSound(name)
+  }
+
+  private writeDiagnostics(): void {
+    if (this.diagTimer) clearTimeout(this.diagTimer)
+    this.diagTimer = setTimeout(() => {
+      this.diagTimer = null
+      // Local troubleshooting only: never include audio, dictated text or app destinations.
+      const payload = JSON.stringify({
+        accessibility_allowed: this.state.accessibilityAllowed, backend: this.stored.backend, cleanup_ready: this.cleanupAvailable,
+        launch_at_login: this.state.launchAtLogin, login_needs_approval: this.state.loginNeedsApproval,
+        memory_mode: this.stored.memoryMode, microphone_allowed: this.state.microphoneAllowed, phase: this.state.phase,
+        remembered_terms: this.state.rememberedTerms, shortcut_registered: this.state.shortcutRegistered,
+        correction_shortcut_registered: this.state.correctionShortcutRegistered, microphone_test_active: this.state.micTestActive
+      }, null, 2)
+      const dest = join(SUPPORT, 'status.json')
+      try {
+        mkdirSync(SUPPORT, { recursive: true })
+        if (typeof writeFile === 'function') writeFile(dest, payload, () => { /* best effort */ })
+        else writeFileSync(dest, payload)
+      } catch { /* diagnostics are best effort */ }
+    }, 50)
+    this.diagTimer.unref?.()
   }
 
   // MARK: Shortcuts
@@ -416,6 +459,8 @@ export class Coordinator extends EventEmitter {
   captureShortcut(active: boolean): void {
     if (active) {
       if (this.capturing) clearTimeout(this.capturing)
+    if (this.diagTimer) clearTimeout(this.diagTimer)
+    if (this.archiveTimer) clearTimeout(this.archiveTimer)
       // Back on after 30 seconds even if the window never reports back.
       this.capturing = setTimeout(() => this.captureShortcut(false), 30_000)
       this.dropFallbacks()
@@ -493,7 +538,7 @@ export class Coordinator extends EventEmitter {
     if (!fromHotkey) this.onToggleRequested()
     if (this.state.phase === 'recording') { void this.stopRecording(); return }
     if (this.state.phase !== 'ready') return
-    this.personal = loadPersonal()
+    this.refreshPersonalIfChanged()
     this.update({ notice: '', vocabulary: this.personal.vocabulary, snippets: this.personal.snippets })
     this.refreshPermissions()
     const status = systemPreferences.getMediaAccessStatus('microphone')
@@ -539,7 +584,7 @@ export class Coordinator extends EventEmitter {
     this.state.recordingStartedAt = startedAt
     this.setPhase('recording', `${this.finishName} to finish. Escape to cancel.`)
     globalShortcut.register('Escape', () => this.cancelRecording())
-    if (this.stored.feedbackSounds) playSound('Tink')
+    this.playCue('Tink')
     this.holdMedia()
     // Look at where the user is while the microphone opens; neither waits for the other.
     try {
@@ -547,7 +592,7 @@ export class Coordinator extends EventEmitter {
       this.recorderStarting = (async () => {
         const device = await this.chooseMicrophone()
         if (token !== this.recordingToken) return
-        await this.recorder!.start({ device })
+        await this.recorder!.start({ device, session: this.session ?? undefined })
       })()
       await this.recorderStarting
     } catch (error) {
@@ -713,8 +758,18 @@ export class Coordinator extends EventEmitter {
     if (!this.session || audio.length <= 44) return
     try {
       const file = writePending(this.session, index, audio)
+      this.pieceFile(file, audio.length, index)
+    } catch (error) {
+      this.update({ notice: `Part of a dictation could not be processed: ${(error as Error).message}` })
+    }
+  }
+
+  /** Zero-copy piece already written to Recovery/pending by the native AVAudioEngine recorder. */
+  pieceFile(file: string, bytes: number, index: number): void {
+    if (!this.session || bytes <= 44) return
+    try {
       this.audioFiles.push(file)
-      this.audioBytes += audio.length
+      this.audioBytes += bytes
       this.worker.send({ command: 'chunk', id: this.session, index, path: file, ...this.requestOptions() })
       this.pieces++
     } catch (error) {
@@ -724,6 +779,10 @@ export class Coordinator extends EventEmitter {
 
   private requestOptions(): Record<string, unknown> {
     const { language, cleanup, cleanupLevel, memoryMode, smartFormatting, writingStyle, learnCorrections, useContext } = this.stored
+    const memory = this.practicing ? 'off' : memoryMode
+    if (this.isLiteralParakeet) {
+      return { language: 'en', cleanup: false, task: 'transcribe', memory, smart_formatting: false, previous_output: '' }
+    }
     const target = this.target
     const kind = target && this.stored.appTones ? appKind(target.app, target.window, target.url ?? '') : ''
     const tone = kind ? this.stored.tones[kind] : ''
@@ -736,7 +795,7 @@ export class Coordinator extends EventEmitter {
       context_terms: contextTerms,
       snippets: this.personal.snippets.map(({ trigger, content }) => ({ trigger, content })),
       task: this.translating ? 'translate' : 'transcribe',
-      memory: this.practicing ? 'off' : memoryMode, smart_formatting: smartFormatting, writing_style: style,
+      memory, smart_formatting: smartFormatting, writing_style: style,
       examples: learnCorrections ? this.personal.examples.map(({ original, corrected }) => ({ original, corrected })) : [],
       // Text before the cursor never leaves this Mac and is never saved.
       context: useContext && target?.editable && !target.secure ? target.before.slice(-500) : '',
@@ -766,32 +825,44 @@ export class Coordinator extends EventEmitter {
       : this.translating ? 'Translating to English on this Mac…' : 'Turning speech into text on this Mac…')
     // A quick second tap can arrive while the microphone or focus snapshot is opening.
     try { await this.recorderStarting } catch { /* stop reports no audio below */ }
-    await this.targetReady
+    if (!this.isLiteralParakeet) await this.targetReady
+    else if (!this.practicing) { try { this.practicing = await this.ownPractice() } catch { /* ignore */ } }
     this.recordingToken++
-    let audio: Buffer | null = null
-    try { audio = (await this.recorder?.stop()) ?? null } catch { audio = null }
-    if (this.stored.feedbackSounds) playSound('Pop')
+    let stopped: RecorderStopResult = null
+    try { stopped = (await this.recorder?.stop()) ?? null } catch { stopped = null }
+    this.playCue('Pop')
     // Pieces cut during the stop flush have arrived by now; IPC keeps its order.
     const id = this.session ?? randomUUID(), pieces = this.pieces
     this.session = null
     this.pieces = 0
-    // If the final tail failed/timed out after earlier pieces already streamed, still finalize those pieces!
-    if (!audio && pieces > 0) {
-      audio = emptyWAV()
-    }
-    if (!audio || (audio.length <= 44 && !pieces)) {
-      this.discardAudio()
-      this.setPhase('ready', 'No audio recorded. Try again.')
-      return
-    }
     let file: string
-    try { file = writePending(id, 'final', audio) } catch (error) {
-      if (pieces) { try { this.worker.send({ command: 'discard', id }) } catch { /* worker gone */ } }
-      this.failRequest(`Could not save the end of the recording: ${(error as Error).message}`)
-      return
+    let bytes: number
+    if (stopped && typeof stopped === 'object' && 'path' in stopped && typeof stopped.path === 'string') {
+      if (stopped.bytes <= 44 && !pieces) {
+        this.audioFiles.push(stopped.path)
+        this.discardAudio()
+        this.setPhase('ready', 'No audio recorded. Try again.')
+        return
+      }
+      file = stopped.path
+      bytes = stopped.bytes
+    } else {
+      let audio: Buffer | null = stopped as Buffer | null
+      if (!audio && pieces > 0) audio = emptyWAV()
+      if (!audio || (audio.length <= 44 && !pieces)) {
+        this.discardAudio()
+        this.setPhase('ready', 'No audio recorded. Try again.')
+        return
+      }
+      try { file = writePending(id, 'final', audio) } catch (error) {
+        if (pieces) { try { this.worker.send({ command: 'discard', id }) } catch { /* worker gone */ } }
+        this.failRequest(`Could not save the end of the recording: ${(error as Error).message}`)
+        return
+      }
+      bytes = audio.length
     }
     this.audioFiles.push(file)
-    this.audioBytes += audio.length
+    this.audioBytes += bytes
     this.send(id, [{ command: 'transcribe', id, path: file, ...this.requestOptions() }])
   }
 
@@ -799,7 +870,15 @@ export class Coordinator extends EventEmitter {
   private send(id: string, requests: Record<string, unknown>[]): void {
     this.requestID = id
     try {
-      for (const request of requests) this.worker.send(request)
+      for (const request of requests) {
+        if (request.command === 'transcribe' && !request.vocabulary && this.personal.vocabulary.length) {
+          request.vocabulary = this.personal.vocabulary.map(({ word, alias }) => ({ word, alias }))
+        }
+        if (request.command === 'transcribe' && !request.snippets && this.personal.snippets.length) {
+          request.snippets = this.personal.snippets.map(({ trigger, content }) => ({ trigger, content }))
+        }
+        this.worker.send(request)
+      }
       this.watchdog = setTimeout(() => {
         if (this.requestID !== id) return
         this.worker.stop()
@@ -856,7 +935,10 @@ export class Coordinator extends EventEmitter {
       case 'ready': {
         this.cleanupAvailable = Boolean(event.cleanup)
         const memory = event.memory as { terms?: number } | undefined
-        this.update({ notice: typeof event.warning === 'string' ? event.warning : this.state.notice, rememberedTerms: memory?.terms ?? 0, download: null })
+        this.update({ notice: typeof event.warning === 'string' ? event.warning : this.state.notice, rememberedTerms: memory?.terms ?? this.state.rememberedTerms, download: null })
+        if (event.native === true && memory?.terms === undefined) {
+          void getMemoryStats().then((stats) => this.update({ rememberedTerms: stats.terms }))
+        }
         this.setPhase('ready', `${this.shortcutName} to start. Press again to finish.`)
         const queued = this.queuedRetry
         this.queuedRetry = null
@@ -882,16 +964,22 @@ export class Coordinator extends EventEmitter {
         const raw = typeof event.raw === 'string' ? event.raw : ''
         const edit = event.mode === 'edit'
         const warning = typeof event.warning === 'string' ? event.warning : ''
-        // A piece that failed left a gap in the text: keep the audio so the whole dictation can be retried.
-        if (this.pieceFailed && text) this.keepAudio('Part of this dictation could not be transcribed')
-        else this.finishAudio()
-        if (event.mode === 'followup') { void this.followUp(text, warning); return }
-        if (event.mode === 'undo') { void this.undoLast(); return }
+        const cleanupAudio = () => {
+          if (this.pieceFailed && text) this.keepAudio('Part of this dictation could not be transcribed')
+          else this.finishAudio()
+        }
+        if (event.mode === 'followup') { cleanupAudio(); void this.followUp(text, warning); return }
+        if (event.mode === 'undo') { cleanupAudio(); void this.undoLast(); return }
         if (!text) {
+          cleanupAudio()
           this.setPhase('ready', edit ? `Selection unchanged. ${warning}`.trim()
             : 'No speech detected. Move closer to the microphone and try again.')
           return
         }
+        // Start pasting before deleting temp WAV files or writing SQLite/markdown notes.
+        const delivery = ++this.deliveryToken
+        const deliveryPromise = this.deliver(text)
+        cleanupAudio()
         const followed = Number(event.instructions ?? 0)
         const detected = typeof event.language === 'string' && event.language ? event.language : this.state.detectedLanguage
         if (detected !== this.stored.detectedLanguage) this.store({ detectedLanguage: detected })
@@ -904,9 +992,18 @@ export class Coordinator extends EventEmitter {
         if (this.practicing) {
           const lesson: AppState['practiceCompleted'][number] = edit ? 'edit' : this.recordingWasHold ? 'hold' : 'tap'
           this.update({ practiceCompleted: [...new Set([...this.state.practiceCompleted, lesson])] })
+        } else if (event.persist_memory === true && this.stored.memoryMode !== 'off') {
+          const mode = this.stored.memoryMode
+          setImmediate(() => {
+            void saveNativeDictation(text, detected || 'en', mode).then((stats) => {
+              if (stats) this.update({ rememberedTerms: stats.terms })
+              this.scheduleArchiveRefresh()
+            }).catch((err: Error) => {
+              this.update({ notice: `Text is ready, but saving the linked note failed: ${err.message}` })
+            })
+          })
         }
-        const delivery = ++this.deliveryToken
-        void this.deliver(text).then((outcome) => {
+        void deliveryPromise.then((outcome) => {
           if (delivery !== this.deliveryToken || this.state.phase === 'failed') return
           if (this.stored.autoPaste && !this.state.accessibilityAllowed) {
             this.update({ notice: 'Enable Dictait in Privacy & Security → Accessibility to paste automatically. Your text is on the clipboard.' })
@@ -915,12 +1012,12 @@ export class Coordinator extends EventEmitter {
           this.setPhase('ready', outcome === 'pasted' ? `${done} ${this.shortcutName} to dictate again.`
             : outcome === 'no-target' ? 'Copied. No text box is focused, so press Command–V where you want it.'
               : 'Copied. Press Command–V to paste.')
-          this.emit('archive')
+          if (event.persist_memory !== true) this.scheduleArchiveRefresh()
         }).catch(async () => {
           if (delivery !== this.deliveryToken || this.state.phase === 'failed') return
           try { await this.copyText(text) } catch { /* clipboard unavailable */ }
           this.setPhase('ready', 'Copied. Press Command–V to paste.')
-          this.emit('archive')
+          if (event.persist_memory !== true) this.scheduleArchiveRefresh()
         })
         break
       }
@@ -943,7 +1040,7 @@ export class Coordinator extends EventEmitter {
       case 'memory':
         this.update({ rememberedTerms: typeof event.terms === 'number' ? event.terms : this.state.rememberedTerms })
         this.writeDiagnostics()
-        this.emit('archive')
+        this.scheduleArchiveRefresh()
         break
       case 'chunk':
         // A cancelled recording's pieces can still be queued in the worker; they are not news.
@@ -978,18 +1075,18 @@ export class Coordinator extends EventEmitter {
       return 'copied'
     }
     const trusted = systemPreferences.isTrustedAccessibilityClient(false)
-    this.update({ accessibilityAllowed: trusted })
+    if (trusted !== this.state.accessibilityAllowed) this.update({ accessibilityAllowed: trusted })
     if (!trusted) {
       await this.copyText(text)
       return 'copied'
     }
-    // Nothing to type into: leave the words on the clipboard instead of pasting into thin air.
-    if ((await this.focusTarget()) === 'none') {
+    // Only inspect Dictait's own window here; helper.deliver() already checks editable() in a
+    // single AX round-trip and returns 'no-target' when nothing editable has focus.
+    const own = await this.ownFocus()
+    if (own === false) {
       await this.copyText(text)
       return 'no-target'
     }
-    // Let the native helper snapshot the clipboard, write `text`, paste, and restore the user's
-    // prior clipboard after verified delivery. If delivery fails, fall back to keeping it copied.
     const outcome = await this.helper.deliver(text)
     if (outcome === 'pasted') {
       this.lastPasted = { text, at: Date.now() }
@@ -1041,14 +1138,6 @@ export class Coordinator extends EventEmitter {
       this.setPhase('ready', 'Copied the new version. Press Command–V where you want it.')
       this.emit('archive')
     }
-  }
-
-  /** 'none' only when we are confident no editable text has focus; unknown cases still paste. */
-  private async focusTarget(): Promise<'text' | 'none' | 'unknown'> {
-    const own = await this.ownFocus()
-    if (own !== null) return own ? 'text' : 'none'
-    const focus = await this.helper.focus()
-    return focus?.editable === true ? 'text' : focus?.editable === false ? 'none' : 'unknown'
   }
 
   /** The paste-last shortcut or the menu: put a recent dictation where the cursor is. */
@@ -1269,12 +1358,14 @@ export class Coordinator extends EventEmitter {
   }
 
   setSettings(patch: Partial<Settings>): void {
+    const nextCleanup = patch.cleanup ?? this.stored.cleanup
     const reload = (patch.backend !== undefined && patch.backend !== this.stored.backend) ||
       (patch.cleanup !== undefined && patch.cleanup !== this.stored.cleanup) ||
-      (patch.cleanupModel !== undefined && patch.cleanupModel !== this.stored.cleanupModel)
+      (nextCleanup && patch.cleanupModel !== undefined && patch.cleanupModel !== this.stored.cleanupModel)
     if (patch.writingStyle !== undefined) patch.writingStyle = patch.writingStyle.slice(0, 300)
     if (patch.tones) patch.tones = { ...this.stored.tones, ...patch.tones }
-    if (patch.backend === 'parakeet' && this.stored.language === 'hi') patch.language = 'auto'
+    if ((patch.backend ?? this.stored.backend) === 'parakeet') patch.language = 'en'
+    else if (patch.backend && this.stored.backend === 'parakeet') patch.language ??= 'auto'
     this.store(patch)
     this.update({ settings: this.settings })
     this.emit('settings', patch)
@@ -1346,7 +1437,7 @@ export class Coordinator extends EventEmitter {
    * heard instead), and names and terms that keep coming up in notes.
    */
   async suggestions(): Promise<Suggestion[]> {
-    const known = new Set(this.personal.vocabulary.flatMap((entry) => [entry.word.toLowerCase(), entry.alias.toLowerCase()]))
+    const known = new Set(this.personal.vocabulary.flatMap((entry) => [entry.word.toLowerCase(), ...entry.alias.split('|').map(alias => alias.trim().toLowerCase())]))
     const dismissed = new Set(this.stored.dismissedSuggestions)
     const seen = new Set<string>()
     const result: Suggestion[] = []
@@ -1456,6 +1547,8 @@ export class Coordinator extends EventEmitter {
     // The helper stops below, before an asynchronous restore could reach it.
     if (this.mediaHeld) { this.helper.releaseMediaNow(this.mediaHeld); this.mediaHeld = null }
     if (this.capturing) clearTimeout(this.capturing)
+    if (this.diagTimer) clearTimeout(this.diagTimer)
+    if (this.archiveTimer) clearTimeout(this.archiveTimer)
     this.recorder?.cancel()
     // Words still on their way, or a long dictation cut short: keep the audio for a retry next time.
     if ((this.requestID || this.state.phase === 'recording') && this.audioFiles.length) this.keepAudio('Dictait quit before this dictation finished')

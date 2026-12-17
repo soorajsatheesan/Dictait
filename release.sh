@@ -1,11 +1,11 @@
 #!/bin/bash
 # Build everything the website offers for download into marketing/downloads/:
-#   Dictait-<version>-mac-arm64.dmg   self-contained app (bundled Python and speech engine)
+#   Dictait-<version>-mac-arm64.dmg   self-contained app (native speech engine; add --with-mlx for Python/MLX)
 #   Dictait-<version>-linux.tar.gz    the lightweight Linux version
 #   SHA256SUMS.txt and latest.json    checksums and the manifest the website reads
 #
-# Usage: ./release.sh                       build locally
-#        ./release.sh --publish owner/repo  also upload a GitHub Release (needs `gh auth login`)
+# Usage: ./release.sh [--with-mlx]          build locally
+#        ./release.sh [--with-mlx] --publish owner/repo  also upload a GitHub Release (needs `gh auth login`)
 #
 # Signing: by default the app is signed locally (ad hoc), so macOS asks people to confirm the
 # first launch. With an Apple Developer ID, set DICTAIT_SIGN_IDENTITY="Developer ID Application: …"
@@ -13,18 +13,28 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 PUBLISH=""
-if [[ "${1:-}" == "--publish" ]]; then PUBLISH="${2:?Usage: ./release.sh --publish owner/repo}"; fi
+WITH_MLX=false
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --with-mlx) WITH_MLX=true; shift ;;
+        --publish) PUBLISH="${2:?Usage: ./release.sh [--with-mlx] --publish owner/repo}"; shift 2 ;;
+        *) echo "Unknown option: $1" >&2; exit 1 ;;
+    esac
+done
 VERSION="$(node -p "require('$ROOT/desktop/package.json').version")"
 OUT="$ROOT/marketing/downloads"
 MAC="Dictait-$VERSION-mac-arm64.dmg"
 LINUX="Dictait-$VERSION-linux.tar.gz"
 mkdir -p "$OUT"
 
-echo "› Bundling the speech engine"
-if [[ ! -x "$ROOT/desktop/build/python/bin/python3" ]]; then bash "$ROOT/desktop/scripts/bundle-python.sh"; fi
-
 echo "› Building the app"
-"$ROOT/build-macos.sh"
+if $WITH_MLX; then
+    echo "› Bundling the optional MLX Python runtime"
+    if [[ ! -x "$ROOT/desktop/build/python/bin/python3" ]]; then bash "$ROOT/desktop/scripts/bundle-python.sh" --mlx; fi
+    "$ROOT/build-macos.sh" --with-mlx
+else
+    "$ROOT/build-macos.sh"
+fi
 APP="$ROOT/dist/Dictait.app"
 
 if [[ -n "${DICTAIT_SIGN_IDENTITY:-}" ]]; then

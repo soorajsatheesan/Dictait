@@ -49,7 +49,7 @@ function fixture(t, spawnWorker) {
   }
   const module = { exports: {} }
   vm.runInNewContext(code, {
-    module, exports: module.exports, process, Buffer, console,
+    module, exports: module.exports, process, Buffer, console, setImmediate,
     Date: class extends Date { static now() { return now } },
     setTimeout: (fn, delay) => { const timer = { unref() {} }; timers.set(timer, { fn, at: now + delay }); return timer },
     clearTimeout: (id) => timers.delete(id),
@@ -206,8 +206,11 @@ test('completed dictation is delivered to current focus without a recording dest
 test('no focused text field copies once without waiting to paste when focus returns', async (t) => {
   const f = fixture(t)
   let editable = false
-  f.model.helper.focus = async () => ({ editable })
+  let focusCalls = 0
+  f.model.helper.focus = async () => { focusCalls++; return { editable } }
+  f.model.helper.deliver = async () => (editable ? 'pasted' : 'no-target')
   assert.equal(await f.model.deliver('test dictation'), 'no-target')
+  assert.equal(focusCalls, 0)
   editable = true
   f.advance(60_000)
   await f.flush()
@@ -777,6 +780,7 @@ test('snippets are validated, updated by trigger and bounded', async (t) => {
   assert.equal(f.model.removeSnippet(first.id).ok, true)
   assert.equal(f.model.restoreSnippet(first, 0).ok, true)
   assert.equal(f.model.state.snippets[0].id, first.id)
+  f.model.stored.smartFormatting = true
   f.model.hotkey('dictate', true); f.model.hotkey('dictate', false)
   await f.flush()
   assert.equal(f.model.requestOptions().snippets.length, 100)
@@ -785,6 +789,17 @@ test('snippets are validated, updated by trigger and bounded', async (t) => {
 
 test('URL-based app detection, ephemeral IDE context terms, cleanup tiers, and raw transcript fallback work end-to-end', async (t) => {
   const f = fixture(t)
+  // Default literal Parakeet mode skips heavy context/tone options.
+  f.model.target = {
+    app: 'com.microsoft.VSCode', appName: 'Code', editable: true, before: '', selected: '',
+    window: 'worker.py — Dictait', document: 'file:///Users/dev/Dictait/macos/backend/worker.py'
+  }
+  const literalOpts = f.model.requestOptions()
+  assert.equal(literalOpts.context_terms, undefined)
+  assert.equal(literalOpts.vocabulary, undefined)
+
+  // Enabling cleanup activates URL detection and ephemeral IDE context terms.
+  f.model.stored.cleanup = true
   // Browser URL detection works even when the tab title is a conversation subject rather than "Claude".
   f.model.target = {
     app: 'com.google.Chrome', appName: 'Google Chrome', editable: true, before: '', selected: '',
@@ -815,4 +830,35 @@ test('URL-based app detection, ephemeral IDE context terms, cleanup tiers, and r
   await f.model.useRawLast()
   assert.deepEqual(replacements, [['Over polished text.', 'my exact spoken words']])
   assert.equal(f.model.state.transcript, 'my exact spoken words')
+})
+
+test('changing cleanupModel while cleanup is off does not restart the worker, and archive refreshes coalesce', async (t) => {
+  const f = fixture(t)
+  let reloads = 0
+  f.model.worker.start = () => { reloads++ }
+  f.model.stored.cleanup = false
+  f.model.stored.cleanupModel = 'fast'
+  f.model.setSettings({ cleanupModel: 'accurate' })
+  assert.equal(reloads, 0)
+
+  let refreshes = 0
+  f.model.on('archive', () => { refreshes++ })
+  f.model.requestID = 'req-1'
+  f.model.handle({ event: 'result', id: 'req-1', text: 'hello' })
+  f.model.handle({ event: 'memory', terms: 5 })
+  await f.flush()
+  f.advance(200)
+  assert.equal(refreshes, 1)
+})
+
+test('literal retries send only personal spellings on the final request', (t) => {
+  const f = fixture(t)
+  const sent = []
+  f.model.worker.send = (message) => sent.push(message)
+  f.model.personal.vocabulary = [{ id: 'p', word: 'Sooraj', alias: 'Suraj', learned: false }]
+  f.model.send('retry', ['chunk', 'transcribe'].map(command => ({ command, ...f.model.requestOptions() })))
+  assert.equal(sent[0].vocabulary, undefined)
+  assert.deepEqual(JSON.parse(JSON.stringify(sent[1].vocabulary)), [{ word: 'Sooraj', alias: 'Suraj' }])
+  assert.equal(sent[1].context_terms, undefined)
+  f.model.clearWatchdog()
 })

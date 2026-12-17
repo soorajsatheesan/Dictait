@@ -10,11 +10,13 @@ extraResources:
   - from: ../macos/backend
     to: backend
     filter: ["*.py", "memory_graph.html"]
-  - from: build/bin/dictait-helper
-    to: bin/dictait-helper
+  - from: build/bin
+    to: bin
+  - from: build/lib
+    to: lib
   - from: resources/tray
     to: tray
-  # Downloadable builds carry their own Python (scripts/bundle-python.sh); source builds leave it empty.
+  # Empty by default (dictait-speech runs without Python). Populated only via bundle-python.sh --mlx.
   - from: build/python
     to: python
 asar: true

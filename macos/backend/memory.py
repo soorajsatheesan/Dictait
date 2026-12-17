@@ -1,6 +1,7 @@
 """Local contextual memory: indexed terms, co-occurrence graph and optional notes."""
 from __future__ import annotations
 
+import contextlib
 import functools
 import json
 import os
@@ -40,12 +41,14 @@ class MemoryStore:
         self.path.chmod(0o600)
         self.db.executescript("""
             PRAGMA journal_mode = WAL;
+            PRAGMA synchronous = NORMAL;
+            PRAGMA temp_store = MEMORY;
             PRAGMA busy_timeout = 5000;
             PRAGMA foreign_keys = ON;
             CREATE TABLE IF NOT EXISTS terms (
                 id INTEGER PRIMARY KEY, term TEXT NOT NULL, normalized TEXT NOT NULL UNIQUE,
                 kind TEXT NOT NULL DEFAULT 'term', uses INTEGER NOT NULL DEFAULT 1,
-                last_used REAL NOT NULL, language TEXT
+                last_used REAL NOT NULL, language TEXT, worthy INTEGER
             );
             CREATE VIRTUAL TABLE IF NOT EXISTS term_search USING fts5(term, tokenize='unicode61');
             CREATE TABLE IF NOT EXISTS links (
@@ -60,15 +63,26 @@ class MemoryStore:
                 note_id TEXT REFERENCES notes(id) ON DELETE CASCADE,
                 term_id INTEGER REFERENCES terms(id), PRIMARY KEY(note_id, term_id)
             );
+            CREATE INDEX IF NOT EXISTS idx_links_target ON links(target);
+            CREATE INDEX IF NOT EXISTS idx_note_terms_term ON note_terms(term_id);
+            CREATE INDEX IF NOT EXISTS idx_notes_created ON notes(created DESC);
+            CREATE INDEX IF NOT EXISTS idx_terms_rank ON terms(uses DESC, last_used DESC);
+            CREATE INDEX IF NOT EXISTS idx_terms_recent ON terms(last_used DESC, uses DESC);
         """)
+        cols = {row[1] for row in self.db.execute("PRAGMA table_info(terms)")}
+        if "worthy" not in cols:
+            self.db.execute("ALTER TABLE terms ADD COLUMN worthy INTEGER")
 
     def remember(self, text, entities, language=None, save_note=False):
         # A model may only index terms that actually occur in the dictated text.
-        entities = [e for e in entities[:24] if isinstance(e, dict) and
-                    isinstance(e.get("term"), str) and 1 < len(e["term"].strip()) <= 80 and
-                    e["term"].casefold().strip() in text.casefold()]
+        if entities:
+            lowered = text.casefold()
+            entities = [e for e in entities[:24] if isinstance(e, dict) and
+                        isinstance(e.get("term"), str) and 1 < len(e["term"].strip()) <= 80 and
+                        e["term"].casefold().strip() in lowered]
         now = time.time()
         ids = set()
+        stale = []
         with self.db:
             for entity in entities:
                 term = entity["term"].strip()
@@ -76,32 +90,42 @@ class MemoryStore:
                 kind = entity.get("kind", "term")
                 if kind not in {"person", "project", "organization", "technical", "topic", "term"}:
                     kind = "term"
-                existing = self.db.execute("SELECT id FROM terms WHERE normalized=?", (key,)).fetchone()
+                existing = self.db.execute("SELECT id, kind, worthy FROM terms WHERE normalized=?", (key,)).fetchone()
                 if existing:
-                    term_id = existing[0]
-                    self.db.execute("UPDATE terms SET uses=uses+1, last_used=?, language=COALESCE(?,language) WHERE id=?", (now, language, term_id))
+                    term_id, existing_kind, existing_worthy = existing
+                    if existing_worthy is None:
+                        worthy = 1 if spelling_worthy(term, existing_kind or kind) else 0
+                        self.db.execute("UPDATE terms SET uses=uses+1, last_used=?, language=COALESCE(?,language), worthy=? WHERE id=?", (now, language, worthy, term_id))
+                    else:
+                        self.db.execute("UPDATE terms SET uses=uses+1, last_used=?, language=COALESCE(?,language) WHERE id=?", (now, language, term_id))
                 else:
-                    cursor = self.db.execute("INSERT INTO terms(term,normalized,kind,last_used,language) VALUES(?,?,?,?,?)", (term, key, kind, now, language))
+                    worthy = 1 if spelling_worthy(term, kind) else 0
+                    cursor = self.db.execute("INSERT INTO terms(term,normalized,kind,last_used,language,worthy) VALUES(?,?,?,?,?,?)", (term, key, kind, now, language, worthy))
                     term_id = cursor.lastrowid
                     self.db.execute("INSERT INTO term_search(rowid,term) VALUES(?,?)", (term_id, term))
                 ids.add(term_id)
-            ordered = sorted(ids)
-            for i, source in enumerate(ordered):
-                for target in ordered[i + 1:]:
-                    self.db.execute("INSERT INTO links(source,target) VALUES(?,?) ON CONFLICT(source,target) DO UPDATE SET weight=weight+1", (source, target))
+            if len(ids) > 1:
+                ordered = sorted(ids)
+                for i, source in enumerate(ordered):
+                    for target in ordered[i + 1:]:
+                        self.db.execute("INSERT INTO links(source,target) VALUES(?,?) ON CONFLICT(source,target) DO UPDATE SET weight=weight+1", (source, target))
+            else:
+                ordered = sorted(ids)
             note_id = None
             if save_note and text.strip():
                 note_id = uuid.uuid4().hex
                 self.db.execute("INSERT INTO notes VALUES(?,?,?,?)", (note_id, text, now, language))
                 self.db.execute("INSERT INTO note_search(id,body) VALUES(?,?)", (note_id, text))
-                self.db.executemany("INSERT INTO note_terms VALUES(?,?)", [(note_id, term_id) for term_id in ordered])
-            # Bound prompt memory and graph size, retaining frequently/recently used terms.
-            stale = self.db.execute("SELECT id, term FROM terms ORDER BY uses DESC,last_used DESC LIMIT -1 OFFSET 2000").fetchall()
-            for term_id, term in stale:
-                self.db.execute("DELETE FROM links WHERE source=? OR target=?", (term_id, term_id))
-                self.db.execute("DELETE FROM note_terms WHERE term_id=?", (term_id,))
-                self.db.execute("DELETE FROM term_search WHERE rowid=?", (term_id,))
-                self.db.execute("DELETE FROM terms WHERE id=?", (term_id,))
+                if ordered:
+                    self.db.executemany("INSERT INTO note_terms VALUES(?,?)", [(note_id, term_id) for term_id in ordered])
+            # Bound prompt memory and graph size only when terms were actually added/updated.
+            if entities:
+                stale = self.db.execute("SELECT id, term FROM terms ORDER BY uses DESC,last_used DESC LIMIT -1 OFFSET 2000").fetchall()
+                for term_id, term in stale:
+                    self.db.execute("DELETE FROM links WHERE source=? OR target=?", (term_id, term_id))
+                    self.db.execute("DELETE FROM note_terms WHERE term_id=?", (term_id,))
+                    self.db.execute("DELETE FROM term_search WHERE rowid=?", (term_id,))
+                    self.db.execute("DELETE FROM terms WHERE id=?", (term_id,))
         if stale:
             vault = self.path.parent / "Notes"
             for term_id, term in stale:
@@ -117,22 +141,28 @@ class MemoryStore:
         words = re.findall(r"\w{3,}", query or "")[:20]
         if words:
             search = " OR ".join('"' + word + '"' for word in words)
-            relevant = self.db.execute("SELECT t.term FROM term_search s JOIN terms t ON t.id=s.rowid WHERE term_search MATCH ? ORDER BY rank LIMIT ?", (search, limit)).fetchall()
+            relevant = self.db.execute("SELECT t.id, t.term, t.kind, t.worthy FROM term_search s JOIN terms t ON t.id=s.rowid WHERE term_search MATCH ? ORDER BY rank LIMIT ?", (search, limit)).fetchall()
             # Include neighboring concepts from the co-occurrence graph.
             neighbors = self.db.execute("""
-                SELECT DISTINCT t.term FROM terms t JOIN links l ON t.id=l.source OR t.id=l.target
+                SELECT DISTINCT t.id, t.term, t.kind, t.worthy FROM terms t JOIN links l ON t.id=l.source OR t.id=l.target
                 WHERE l.source IN (SELECT rowid FROM term_search WHERE term_search MATCH ?)
                    OR l.target IN (SELECT rowid FROM term_search WHERE term_search MATCH ?)
                 ORDER BY t.last_used DESC LIMIT ?
             """, (search, search, limit)).fetchall()
             relevant += neighbors
-        recent = self.db.execute("SELECT term FROM terms ORDER BY last_used DESC,uses DESC LIMIT ?", (limit * 2,)).fetchall()
-        # Only genuine proper nouns, OOV names and titled product/project names become spelling hints;
-        # topics and ordinary lowercase English words must never bias Whisper or rewrite casing.
-        kinds = dict(self.db.execute("SELECT term, kind FROM terms").fetchall())
-        terms = [term for term in dict.fromkeys(row[0] for row in relevant + recent)
-                 if spelling_worthy(term, kinds.get(term, "term"))][:limit]
-        return [{"word": term, "alias": ""} for term in terms]
+        recent = self.db.execute("SELECT id, term, kind, worthy FROM terms ORDER BY last_used DESC,uses DESC LIMIT ?", (limit * 2,)).fetchall()
+        seen = set()
+        terms = []
+        for _tid, term, kind, worthy in relevant + recent:
+            if term in seen:
+                continue
+            seen.add(term)
+            is_worthy = bool(worthy) if worthy is not None else spelling_worthy(term, kind or "term")
+            if is_worthy:
+                terms.append({"word": term, "alias": ""})
+                if len(terms) >= limit:
+                    break
+        return terms
 
     def search(self, query, limit=10):
         words = re.findall(r"\w+", query)[:20]
@@ -198,7 +228,7 @@ class MemoryStore:
         note_terms = [{"note": note_id, "term": term_id} for note_id, term_id in self.db.execute("SELECT note_id,term_id FROM note_terms")]
         encoded = json.dumps({"terms": terms, "notes": notes, "links": links, "note_terms": note_terms}, ensure_ascii=False)
         encoded = encoded.replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
-        template = Path(__file__).with_name("memory_graph.html").read_text(encoding="utf-8")
+        template = _graph_template()
         graph = destination / "graph.html"
         _write_atomic(graph, template.replace("__DICTAIT_DATA__", encoded), mode=0o600)
 
@@ -270,6 +300,8 @@ class MemoryStore:
         return True
 
     def close(self):
+        with contextlib.suppress(sqlite3.Error):
+            self.db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         self.db.close()
 
 
@@ -279,7 +311,7 @@ a about actually add after again ah ahh all alright also am an and any anything 
 been before being both build bureau but by call can check clean close come cool could day definitely did do does done dude each
 eight er erm even every everyone everything fine first five for four from get give go going good got great guys had has have he
 hello her here hey hi him his hmm hmmm how i if in into is it its just keep kind know last left let like literally little look looks
-made make many maybe mean mess mine more most much my need needed new next nice nine no nope not now number of off oh ohh ok okay
+made make many maybe me mean mess mine more most much my need needed new next nice nine no nope not now number of off oh ohh ok okay
 old on one only or other our ours out over please point pretty probably put read really right run said same say second section
 sections see send set seven she should show six so someone something soon sooo sort start still stop stuff such sure take tell ten
 test than thank thanks that the their them then there these they thing things think third this those three through to today tomorrow
@@ -303,13 +335,96 @@ def meaningful(term):
 
 
 @functools.lru_cache(maxsize=1)
+def _graph_template():
+    return Path(__file__).with_name("memory_graph.html").read_text(encoding="utf-8")
+
+
+class _SortedWordList:
+    """Compact ~2.2 MB sorted byte buffer replacing a ~21 MB Python frozenset of str objects."""
+    __slots__ = ("_data", "_len")
+
+    def __init__(self, data: bytes):
+        self._data = data
+        self._len = len(data)
+
+    def __bool__(self):
+        return self._len > 0
+
+    def __contains__(self, word):
+        if not self._len or not isinstance(word, str) or not word.isascii():
+            return False
+        needle = word.encode("ascii")
+        data = self._data
+        lo, hi = 0, self._len
+        while lo < hi:
+            mid = (lo + hi) // 2
+            start = data.rfind(b"\n", 0, mid) + 1
+            end = data.find(b"\n", mid)
+            if end < 0:
+                end = self._len
+            entry = data[start:end]
+            if entry == needle:
+                return True
+            if entry < needle:
+                lo = end + 1
+            else:
+                hi = start - 1 if start > 0 else 0
+        return False
+
+
+def _insert_sorted_word(buf: bytearray, word: bytes):
+    lo, hi = 0, len(buf)
+    while lo < hi:
+        mid = (lo + hi) // 2
+        start = buf.rfind(b"\n", 0, mid) + 1
+        end = buf.find(b"\n", mid)
+        if end < 0:
+            end = len(buf)
+        if buf[start:end] < word:
+            lo = end + 1
+        else:
+            hi = start
+    if lo >= len(buf):
+        if buf:
+            buf.append(10)
+        buf.extend(word)
+    else:
+        buf[lo:lo] = word + b"\n"
+
+
+@functools.lru_cache(maxsize=1)
 def dictionary():
     """Lowercase English words from macOS's own word list (proper nouns there are capitalized)."""
     try:
-        with open("/usr/share/dict/words", encoding="utf-8", errors="ignore") as words:
-            return frozenset(line.strip() for line in words if line[:1].islower())
+        raw = Path("/usr/share/dict/words").read_bytes()
     except OSError:
-        return frozenset()
+        return _SortedWordList(b"")
+    # Single-pass byte scan avoids allocating ~210k temporary Python bytes objects (~32 MB peak).
+    out = bytearray()
+    prev = b""
+    inversions = 0
+    n = len(raw)
+    s = 0
+    while s < n:
+        e = raw.find(b"\n", s)
+        if e < 0:
+            e = n
+        if e > s and 97 <= raw[s] <= 122:
+            word = raw[s:e].strip()
+            if word and word.isascii():
+                if word >= prev:
+                    if out:
+                        out.append(10)
+                    out.extend(word)
+                    prev = word
+                else:
+                    inversions += 1
+                    if inversions > 256:
+                        words = sorted(line.strip() for line in raw.splitlines() if line[:1].islower() and line.isascii())
+                        return _SortedWordList(b"\n".join(words))
+                    _insert_sorted_word(out, word)
+        s = e + 1
+    return _SortedWordList(bytes(out))
 
 
 def in_dictionary(word):

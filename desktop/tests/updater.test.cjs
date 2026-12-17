@@ -13,7 +13,8 @@ function load() {
   const module = { exports: {} }
   vm.runInNewContext(code, {
     module, exports: module.exports, process, Buffer, console, setTimeout, setInterval,
-    require: (name) => name === 'electron' ? { app: { getVersion: () => '0.6.6', isPackaged: true, quit() {} }, net: { fetch: async () => ({ ok: false, status: 500 }) } } : require(name)
+    fetch: async () => ({ ok: false, status: 500 }),
+    require: (name) => name === 'electron' ? { app: { getVersion: () => '0.6.6', isPackaged: true, quit() {} } } : require(name)
   })
   return module.exports
 }

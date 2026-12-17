@@ -61,8 +61,8 @@ export function VocabularyView({ vocabulary, search }: { vocabulary: VocabularyE
           </div>
           <div className="teach-fields">
             <label className="field">
-              <span className="field-label">Often heard as <span className="faint">· optional</span></span>
-              <input value={alias} onChange={(event) => setAlias(event.target.value)} placeholder="queen" spellCheck={false} maxLength={100} />
+              <span className="field-label">Often heard as <span className="faint">· separate variants with |</span></span>
+              <input value={alias} onChange={(event) => setAlias(event.target.value)} placeholder="queen | qwen" spellCheck={false} maxLength={100} />
             </label>
             <span className="teach-arrow" aria-hidden><ArrowRight size={16} strokeWidth={2} /></span>
             <label className="field primary">

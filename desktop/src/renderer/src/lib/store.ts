@@ -1,10 +1,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { AppState, Archive, ArchivedNote, ArchivedTerm, DictaitAPI } from '@shared/types'
-import { createMock } from './mock'
 
 const real = window.dictait
-/** The Electron bridge, or a simulated one in previews and plain browsers. */
-export const api: DictaitAPI = real && !real.preview ? real : createMock(real)
+/** The Electron bridge, or a simulated one in previews and plain browsers (loaded lazily via initApi). */
+export let api: DictaitAPI = real as DictaitAPI
+
+export async function initApi(): Promise<void> {
+  if (real && !real.preview) return
+  const { createMock } = await import('./mock')
+  api = createMock(real)
+}
 
 export function useAppState(): AppState | null {
   const [state, setState] = useState<AppState | null>(null)

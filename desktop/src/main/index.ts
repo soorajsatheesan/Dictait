@@ -1,8 +1,8 @@
-import { app, ipcMain, Menu, nativeTheme, session, shell, type MenuItemConstructorOptions } from 'electron'
+import { app, ipcMain, Menu, nativeTheme, shell, type MenuItemConstructorOptions, type Session } from 'electron'
 import { join } from 'node:path'
 import { DEFAULT_SHORTCUTS, type ShortcutAction } from '@shared/shortcuts'
 import type { Appearance, Section, Settings, Snippet, Tones, VocabularyEntry } from '@shared/types'
-import { readArchive } from './archive'
+import { closeMemory, readArchive } from './archive'
 import { Coordinator, openPrivacy } from './coordinator'
 import { DesktopWindow } from './desktop'
 import { NativeHelper } from './helper'
@@ -17,6 +17,9 @@ import { appBundle, Updater } from './updater'
 // Chromium's own state stays in a subfolder, apart from notes and vocabulary.
 app.setPath('userData', join(SUPPORT, 'Desktop'))
 app.setName('Dictait')
+// Dictait uses native NSPanel + AVAudioEngine for the HUD and 2D DOM/canvas for the on-demand
+// window (zero WebGL). Disabling Chromium's GPU process saves ~26 MB idle and ~58 MB when open.
+if (process.env.DICTAIT_GPU !== '1') app.disableHardwareAcceleration()
 
 const preload = join(__dirname, '../preload/index.js')
 const rendererDir = join(__dirname, '../renderer')
@@ -81,11 +84,19 @@ function launch(): void {
   model.onNotice = (title, detail) => hud.notify(title, detail)
   applyAppearance(model.stored.appearance)
 
-  // Only the indicator may use the microphone, and only while recording.
-  session.defaultSession.setPermissionRequestHandler((contents, permission, callback) => {
-    callback(permission === 'media' && isHudURL(contents.getURL()))
-  })
-  session.defaultSession.setPermissionCheckHandler((contents, permission) => permission === 'media' && isHudURL(contents?.getURL()))
+  // Attach media-permission guards lazily when a session or WebContents is actually created,
+  // avoiding eager session.defaultSession initialization (which spawns an idle renderer process).
+  const guardedSessions = new WeakSet<Session>()
+  const guardSession = (target: Session): void => {
+    if (guardedSessions.has(target)) return
+    guardedSessions.add(target)
+    target.setPermissionRequestHandler((contents, permission, callback) => {
+      callback(permission === 'media' && isHudURL(contents.getURL()))
+    })
+    target.setPermissionCheckHandler((contents, permission) => permission === 'media' && isHudURL(contents?.getURL()))
+  }
+  app.on('session-created', guardSession)
+  app.on('web-contents-created', (_event, contents) => guardSession(contents.session))
 
   model.on('state', (state) => desktop.send('state', state))
   model.on('level', (level: number) => { if (desktop.isVisible) desktop.send('level', level) })
@@ -109,7 +120,7 @@ function launch(): void {
   app.on('activate', () => desktop.show())
   app.on('window-all-closed', () => { /* Keep dictation available from the menu bar. */ })
   // The recording panel never closes on its own, which would cancel a quit, so tear it down first.
-  app.on('before-quit', () => { model.shutdown(); hud.destroy() })
+  app.on('before-quit', () => { model.shutdown(); hud.destroy(); closeMemory() })
   process.on('SIGTERM', () => app.quit())
 
   // Login launches stay in the background; opening the app shows its window.

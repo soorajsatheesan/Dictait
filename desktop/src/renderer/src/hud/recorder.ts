@@ -33,8 +33,11 @@ export class Recorder {
   private floor = 0
   private pieces = 0
   private stream: MediaStream | null = null
+  private source: MediaStreamAudioSourceNode | null = null
   private context: AudioContext | null = null
   private node: AudioWorkletNode | null = null
+  private mute: GainNode | null = null
+  private workletLoaded = false
   private chunks: Float32Array[] = []
   private session = 0
 
@@ -67,14 +70,31 @@ export class Recorder {
       throw new Error('Could not start the microphone. Check your input device in System Settings → Sound.')
     }
     if (session !== this.session) { stream.getTracks().forEach((track) => track.stop()); throw new Error('Cancelled.') }
-    let context: AudioContext
-    try { context = new AudioContext({ sampleRate: RATE, latencyHint: 'interactive' }) } catch { context = new AudioContext({ latencyHint: 'interactive' }) }
-    try { await context.audioWorklet.addModule(new URL('recorder-worklet.js', document.baseURI).href) }
-    catch (error) { stream.getTracks().forEach((track) => track.stop()); void context.close(); throw error }
-    if (session !== this.session) { stream.getTracks().forEach((track) => track.stop()); void context.close(); throw new Error('Cancelled.') }
+    let context = this.context && this.context.state !== 'closed' ? this.context : null
+    if (!context) {
+      this.workletLoaded = false
+      try { context = new AudioContext({ sampleRate: RATE, latencyHint: 'interactive' }) } catch { context = new AudioContext({ latencyHint: 'interactive' }) }
+    }
+    if (!this.workletLoaded) {
+      try {
+        await context.audioWorklet.addModule(new URL('recorder-worklet.js', document.baseURI).href)
+        this.workletLoaded = true
+      } catch (error) {
+        stream.getTracks().forEach((track) => track.stop())
+        void context.close()
+        this.context = null
+        throw error
+      }
+    }
+    if (session !== this.session) {
+      stream.getTracks().forEach((track) => track.stop())
+      this.context = context
+      void context.suspend?.()
+      throw new Error('Cancelled.')
+    }
     const source = context.createMediaStreamSource(stream)
-    const node = new AudioWorkletNode(context, 'dictait-recorder', { numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1] })
-    const mute = context.createGain()
+    const node = this.node ?? new AudioWorkletNode(context, 'dictait-recorder', { numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1] })
+    const mute = this.mute ?? context.createGain()
     mute.gain.value = 0
     node.port.onmessage = (event: MessageEvent<{ samples?: Float32Array; rms?: number }>) => {
       if (session !== this.session || !event.data.samples) return
@@ -84,12 +104,12 @@ export class Recorder {
       this.considerCut(event.data.samples.length, event.data.rms ?? 0, context.sampleRate)
     }
     source.connect(node)
-    node.connect(mute).connect(context.destination) // Keeps the graph pulled; silent.
+    if (!this.node) node.connect(mute).connect(context.destination) // Keeps the graph pulled; silent.
     for (const track of stream.getAudioTracks()) track.addEventListener('ended', () => { if (this.stream === stream) this.onEnded() })
-    try { if (context.state === 'suspended') await context.resume() }
-    catch (error) { stream.getTracks().forEach((track) => track.stop()); node.disconnect(); void context.close(); throw error }
-    if (session !== this.session) { stream.getTracks().forEach((track) => track.stop()); node.disconnect(); void context.close(); throw new Error('Cancelled.') }
-    this.stream = stream; this.context = context; this.node = node; this.chunks = []
+    try { if (context.state === 'suspended') await context.resume?.() }
+    catch (error) { stream.getTracks().forEach((track) => track.stop()); source.disconnect?.(); void context.suspend?.(); throw error }
+    if (session !== this.session) { stream.getTracks().forEach((track) => track.stop()); source.disconnect?.(); void context.suspend?.(); throw new Error('Cancelled.') }
+    this.stream = stream; this.source = source; this.context = context; this.node = node; this.mute = mute; this.chunks = []
     this.pieceSamples = 0; this.quietSamples = 0; this.voicedSamples = 0; this.floor = 0; this.pieces = 0
   }
 
@@ -164,9 +184,17 @@ export class Recorder {
   private release(): void {
     if (this.node) this.node.port.onmessage = null
     this.stream?.getTracks().forEach((track) => track.stop())
-    this.node?.disconnect()
-    if (this.context && this.context.state !== 'closed') void this.context.close()
-    this.stream = null; this.context = null; this.node = null; this.chunks = []
+    this.source?.disconnect?.()
+    if (this.context && this.context.state !== 'closed') {
+      if (typeof this.context.suspend === 'function') {
+        void this.context.suspend().catch(() => {})
+      } else {
+        this.node?.disconnect()
+        void this.context.close()
+        this.context = null; this.node = null; this.mute = null; this.workletLoaded = false
+      }
+    }
+    this.stream = null; this.source = null; this.chunks = []
   }
 }
 
@@ -195,15 +223,50 @@ function toWAV(chunks: Float32Array[], rate: number): ArrayBuffer | null {
   return encodeWAV(rate === RATE ? samples : resample(samples, rate, RATE), RATE)
 }
 
-/** Hann-windowed sinc anti-aliasing filter when downsampling; linear interpolation when upsampling (e.g. 8 kHz Bluetooth HFP). */
+interface FirKernel { radius: number; phases: number; taps: number; table: Float32Array }
+const kernelCache = new Map<string, FirKernel>()
+
+function firKernel(ratio: number): FirKernel {
+  const key = ratio.toFixed(6)
+  const cached = kernelCache.get(key)
+  if (cached) return cached
+  const cutoff = 0.9 / ratio
+  const radius = Math.max(4, Math.min(16, Math.ceil(3 * ratio)))
+  const phases = 64
+  const taps = radius * 2 + 1
+  const table = new Float32Array(phases * taps)
+  for (let p = 0; p < phases; p++) {
+    const frac = p / phases
+    const base = p * taps
+    let weightSum = 0
+    for (let k = 0; k < taps; k++) {
+      const dx = (k - radius) - frac
+      const u = Math.PI * cutoff * dx
+      const sinc = Math.abs(u) < 1e-6 ? 1 : Math.sin(u) / u
+      const win = Math.abs(dx) >= radius + 1 ? 0 : 0.5 * (1 + Math.cos((Math.PI * dx) / (radius + 1)))
+      const w = sinc * win
+      table[base + k] = w
+      weightSum += w
+    }
+    if (weightSum > 0) {
+      const inv = 1 / weightSum
+      for (let k = 0; k < taps; k++) table[base + k] *= inv
+    }
+  }
+  const kernel = { radius, phases, taps, table }
+  if (kernelCache.size > 8) kernelCache.clear()
+  kernelCache.set(key, kernel)
+  return kernel
+}
+
+/** Polyphase Hann-windowed sinc anti-aliasing filter when downsampling; linear interpolation when upsampling. */
 export function resample(input: Float32Array, from: number, to: number): Float32Array {
   if (input.length === 0 || from <= 0 || to <= 0) return new Float32Array(0)
   if (from === to) return input
   const ratio = from / to
   const output = new Float32Array(Math.max(1, Math.round(input.length / ratio)))
+  const last = input.length - 1
   if (ratio < 1) {
-    // Upsampling: linear interpolation avoids zero-stuffed samples.
-    const last = input.length - 1
     for (let i = 0; i < output.length; i++) {
       const pos = i * ratio
       const idx = Math.min(last, Math.floor(pos))
@@ -213,25 +276,30 @@ export function resample(input: Float32Array, from: number, to: number): Float32
     }
     return output
   }
-  const cutoff = 0.9 / ratio
-  const radius = Math.max(4, Math.min(16, Math.ceil(3 * ratio)))
-  const last = input.length - 1
+  const { radius, phases, taps, table } = firKernel(ratio)
   for (let i = 0; i < output.length; i++) {
     const center = i * ratio
-    const start = Math.max(0, Math.floor(center) - radius)
-    const end = Math.min(last, Math.ceil(center) + radius)
-    let sum = 0
-    let weightSum = 0
-    for (let j = start; j <= end; j++) {
-      const dx = j - center
-      const u = Math.PI * cutoff * dx
-      const sinc = Math.abs(u) < 1e-6 ? 1 : Math.sin(u) / u
-      const win = 0.5 * (1 + Math.cos((Math.PI * dx) / (radius + 1)))
-      const w = sinc * win
-      sum += input[j] * w
-      weightSum += w
+    const baseIdx = Math.floor(center)
+    let phase = Math.round((center - baseIdx) * phases)
+    let origin = baseIdx - radius
+    if (phase >= phases) { phase = 0; origin += 1 }
+    const kBase = phase * taps
+    if (origin >= 0 && origin + taps <= input.length) {
+      let sum = 0
+      for (let k = 0; k < taps; k++) sum += input[origin + k] * table[kBase + k]
+      output[i] = sum
+    } else {
+      let sum = 0, wSum = 0
+      for (let k = 0; k < taps; k++) {
+        const idx = origin + k
+        if (idx >= 0 && idx <= last) {
+          const w = table[kBase + k]
+          sum += input[idx] * w
+          wSum += w
+        }
+      }
+      output[i] = wSum > 0 ? sum / wSum : input[Math.min(last, Math.max(0, baseIdx))]
     }
-    output[i] = weightSum > 0 ? sum / weightSum : input[Math.min(last, Math.round(center))]
   }
   return output
 }

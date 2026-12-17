@@ -73,8 +73,8 @@ export function createMock(real?: DictaitAPI): DictaitAPI {
     microphoneAllowed: true, accessibilityAllowed: !fresh && !failed, shortcutRegistered: true, correctionShortcutRegistered: true, launchAtLogin: true, loginNeedsApproval: false,
     rememberedTerms: termList.length,
     settings: {
-      backend: 'whisper', language: 'auto', cleanup: true, cleanupLevel: 'light', cleanupModel: 'fast', autoPaste: true, smartFormatting: true, writingStyle: 'Keep my natural tone and wording.',
-      memoryMode: 'notes', learnCorrections: true, appearance: 'system', useContext: true, voiceEdits: true, appTones: true, microphone: 'auto',
+      backend: 'parakeet', language: 'en', cleanup: false, cleanupLevel: 'light', cleanupModel: 'fast', autoPaste: true, smartFormatting: false, writingStyle: 'Keep my natural tone and wording.',
+      memoryMode: 'notes', learnCorrections: true, appearance: 'system', useContext: true, voiceEdits: false, appTones: true, microphone: 'auto',
       setupDone: params.get('section') !== 'setup', autoUpdate: true, feedbackSounds: true, shortcuts: { ...DEFAULT_SHORTCUTS }, whileRecording: 'pause',
       tones: {
         ai: 'Write it as a clear request to an AI assistant: the goal first, then details and constraints. Keep file names, code terms and commands exact.',

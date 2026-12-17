@@ -249,7 +249,7 @@ export interface HudState {
 }
 
 export type RecorderCommand = 'start' | 'stop' | 'cancel'
-export interface RecorderOptions { device?: string | null; monitor?: boolean; requestId?: number }
+export interface RecorderOptions { device?: string | null; monitor?: boolean; requestId?: number; session?: string }
 
 export interface WordResult {
   ok: boolean

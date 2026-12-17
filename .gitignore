@@ -17,7 +17,9 @@ dist/
 desktop/node_modules/
 desktop/out/
 desktop/build/bin/
+desktop/build/lib/
 desktop/build/python/
+desktop/build/.python-stash-*
 desktop/build/cache/
 # The website is its own repository (deployed to Vercel).
 marketing/

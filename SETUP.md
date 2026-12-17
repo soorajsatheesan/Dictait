@@ -96,7 +96,7 @@ Only needed if you want to use it for the fixes above. Installing Homebrew asks 
 What it does, so you can report progress:
 
 1. Creates a private Python runtime in `~/Library/Application Support/Dictait/runtime/`.
-2. Downloads and warms the speech model (Whisper Large v3 Turbo) and the cleanup model (Qwen 2B). This is the slow part.
+2. Loads Parakeet Unified English 0.6B. Grammar cleanup, spoken commands and voice edits are off by default.
 3. Builds the desktop app with npm and signs it locally.
 4. Replaces `~/Applications/Dictait.app`, quitting any running copy first, and opens it.
 
@@ -154,7 +154,7 @@ Preferences live in `~/Library/Application Support/Dictait/settings.json`. The a
 
 | Key | Values | Meaning |
 |---|---|---|
-| `backend` | `"whisper"` (default), `"parakeet"` | Speech model. Parakeet: English/European only, no Hindi. |
+| `backend` | `"parakeet"` (default), `"whisper"`, `"whisper-large"` | Parakeet Unified is fixed to English. Choose Whisper for multilingual speech. |
 | `language` | `"auto"`, `"en"`, `"hi"` | `"en"` skips language detection and is slightly faster. |
 | `cleanup` | `true` / `false` | Grammar and filler cleanup with the local Qwen model. |
 | `smartFormatting` | `true` / `false` | Follow spoken instructions like "make this into bullet points". |

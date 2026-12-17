@@ -14,6 +14,28 @@ import worker
 import numpy as np
 
 
+class UnifiedTests(unittest.TestCase):
+    def test_local_weights_take_priority_offline(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(Path, "home", return_value=Path(directory)):
+            model = Path(directory) / ".t3/userdata/speech/models" / worker.PARAKEET_FILE
+            model.parent.mkdir(parents=True)
+            model.touch()
+            self.assertEqual(worker.parakeet_path(self.fail), model)
+            own = Path(directory) / "Library/Application Support/Dictait/models" / worker.PARAKEET_FILE
+            own.parent.mkdir(parents=True)
+            own.touch()
+            self.assertEqual(worker.parakeet_path(self.fail), own)
+
+    def test_language_is_fixed_even_with_a_stale_hint(self):
+        engine = worker.Engine("parakeet", memory=False)
+        engine.stt = Mock()
+        engine.stt.run.return_value.text = "Hello there."
+        audio = np.zeros(16000, dtype=np.float32)
+        self.assertEqual(engine.transcribe(audio, "hi"), "Hello there.")
+        engine.stt.run.assert_called_once_with(audio, timestamps="none")
+        self.assertEqual(engine.detected_language, "en")
+
+
 class FakeEngine:
     def __init__(self):
         self.calls = 0
@@ -77,6 +99,44 @@ class WorkerTests(unittest.TestCase):
         request = {"command": "transcribe", "id": "test", "path": str(path), **kwargs}
         worker.serve(engine, [json.dumps(request)], output)
         return [json.loads(line) for line in output.getvalue().splitlines()]
+
+    def test_stt_only_keeps_literal_chunks_and_skips_rewrites(self):
+        engine = worker.Engine(memory=False)
+        self.assertFalse(engine.cleanup_enabled)
+        engine.stt = Mock()
+        engine.stt.run.side_effect = [SimpleNamespace(text="Um, Maya, Maya."), SimpleNamespace(text="Scratch that.")]
+        engine.clean = Mock(side_effect=AssertionError("unexpected cleanup"))
+        with tempfile.TemporaryDirectory() as directory:
+            event = run_session(engine, directory, 2, vocabulary=[{"word": "Maia", "alias": "Maya"}],
+                                context="mid sentence", smart_formatting=False, cleanup=False)[-1]
+        self.assertEqual(event["raw"], "Um, Maya, Maya. Scratch that.")
+        self.assertEqual(event["text"], "Um, Maia, Maia. Scratch that.")
+        engine.clean.assert_not_called()
+
+    def test_personal_spellings_across_literal_chunks(self):
+        engine = worker.Engine(memory=False)
+        engine.stt = Mock()
+        engine.stt.run.side_effect = [SimpleNamespace(text="SURAJ at Truff"), SimpleNamespace(text="Air, Truffa and Surajit.")]
+        rules = [{"word": "Sooraj", "alias": "Suraj"}, {"word": "Truffaire", "alias": "Truffa | Truff air"}]
+        with tempfile.TemporaryDirectory() as directory:
+            result = run_session(engine, directory, 2, vocabulary=rules, smart_formatting=False, cleanup=False)[-1]
+        self.assertEqual(result["raw"], "SURAJ at Truff Air, Truffa and Surajit.")
+        self.assertEqual(result["text"], "Sooraj at Truffaire, Truffaire and Surajit.")
+
+    def test_literal_snippet_keeps_saved_text_and_expands_local_time(self):
+        engine = worker.Engine(memory=False)
+        engine.stt = Mock()
+        engine.stt.run.side_effect = [SimpleNamespace(text=t) for t in
+                                       ("Please insert status log.", "Suraj, insert signature.", "My signature matters.")]
+        options = dict(smart_formatting=False, cleanup=False, vocabulary=[{"word": "Sooraj", "alias": "Suraj"}],
+                       snippets=[{"trigger": "status log", "content": "{{date}} {{time}}"},
+                                 {"trigger": "signature", "content": "Suraj LLC"}])
+        with tempfile.TemporaryDirectory() as directory:
+            whole, inline, plain = [run_session(engine, directory, 1, **options)[-1] for _ in range(3)]
+        self.assertEqual(whole["mode"], "snippet")
+        self.assertRegex(whole["text"], r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$")
+        self.assertEqual(inline["text"], "Sooraj, Suraj LLC.")
+        self.assertEqual(plain["text"], plain["raw"])
 
     def test_transcript_delivered_and_audio_left_to_the_app(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -329,7 +389,7 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(engine.edits, [])
 
     def test_short_auto_transcription_keeps_language_and_vocabulary_hint(self):
-        engine = worker.Engine(memory=False)
+        engine = worker.Engine("whisper", memory=False)
         engine.stt = Mock()
         engine.vocabulary = [{"word": "Maya"}]
         audio = object()
@@ -340,7 +400,7 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(engine.detected_language, "fr")
 
     def test_short_auto_transcription_falls_back_with_detected_language(self):
-        engine = worker.Engine(memory=False)
+        engine = worker.Engine("whisper", memory=False)
         engine.stt = Mock()
         engine.stt.transcribe.return_value = {"language": "hi", "segments": [{"text": "नमस्ते।"}]}
         with patch.object(engine, "whisper_single_window", return_value=(None, "hi")):
@@ -848,7 +908,7 @@ class UndoAndTranslateTests(unittest.TestCase):
         self.assertNotIn("mode", event)
 
     def test_whisper_is_asked_to_translate(self):
-        engine = worker.Engine(memory=False)
+        engine = worker.Engine("whisper", memory=False)
         engine.stt = Mock()
         engine.stt.transcribe.return_value = {"language": "hi", "segments": [{"text": "I am coming."}]}
         engine.task = "translate"
@@ -954,7 +1014,7 @@ class AccuracyAndIntentProtectionTests(unittest.TestCase):
         self.assertLessEqual(len(prompt), 460)
 
     def test_memory_terms_never_overwrite_raw_transcript_or_pollute_whisper_prompt(self):
-        engine = worker.Engine(memory=False)
+        engine = worker.Engine("whisper", memory=False)
         engine.stt = Mock()
         engine.stt.transcribe.return_value = {"language": "en", "segments": [{"text": "check accuracy and settings."}]}
         engine.memory = Mock()
@@ -975,7 +1035,9 @@ class AccuracyAndIntentProtectionTests(unittest.TestCase):
         self.assertEqual(events[-2]["text"], "check accuracy and settings.")
 
     def test_fit_to_context_preserves_proper_nouns_and_days(self):
-        self.assertEqual(worker.fit_to_context("Google announced it.", "I heard that"), " Google announced it.")
+        # Ubuntu wamerican contains lowercase google. Exercise the same case on macOS.
+        with patch("memory.in_dictionary", return_value=True):
+            self.assertEqual(worker.fit_to_context("Google announced it.", "I heard that"), " Google announced it.")
         self.assertEqual(worker.fit_to_context("Monday works.", "Let's meet on"), " Monday works.")
         self.assertEqual(worker.fit_to_context("Then we ship.", "We plan and"), " then we ship.")
 

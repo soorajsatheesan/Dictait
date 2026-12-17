@@ -102,9 +102,9 @@ export function Island() {
           <AnimatePresence mode="popLayout" initial={false}>
             {open && (
               <motion.div key={recording ? 'recording' : 'status'} className="island-content" style={{ paddingTop: top }}
-                initial={{ opacity: 0, scale: 0.94, filter: 'blur(6px)' }}
-                animate={{ opacity: 1, scale: 1, filter: 'blur(0px)', transition: { ...snappy, delay: 0.06 } }}
-                exit={{ opacity: 0, scale: 0.97, filter: 'blur(4px)', transition: { duration: 0.12 } }}>
+                initial={{ opacity: 0, scale: 0.96, y: -2 }}
+                animate={{ opacity: 1, scale: 1, y: 0, transition: { ...snappy, delay: 0.04 } }}
+                exit={{ opacity: 0, scale: 0.98, transition: { duration: 0.1 } }}>
                 {recording ? <Recording hud={hud} samples={samples} line={line!} /> : <Status hud={hud} />}
               </motion.div>
             )}
@@ -231,7 +231,7 @@ function LiveText({ text }: { text: string }) {
       <span className="live-inner">
         {shown.stable.slice(-160)}
         {shown.added && (
-          <motion.span key={shown.seq} initial={{ opacity: 0, filter: 'blur(3px)' }} animate={{ opacity: 1, filter: 'blur(0px)' }} transition={{ duration: 0.35 }}>
+          <motion.span key={shown.seq} initial={{ opacity: 0, y: 2 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.25 }}>
             {shown.added}
           </motion.span>
         )}
@@ -304,10 +304,15 @@ function DotMatrix({ samples }: { samples: React.RefObject<Sample[]> }) {
     const top = (height - (rows - 1) * pitch) / 2
     const speed = pitch / 46 // one column every ~46 ms
     const shown = new Float32Array(columns)
+    const buckets = 10
+    const bucketX: number[][] = Array.from({ length: buckets }, () => [])
+    const bucketY: number[][] = Array.from({ length: buckets }, () => [])
+    const bucketR: number[][] = Array.from({ length: buckets }, () => [])
     let frame = 0
     const draw = () => {
       const now = performance.now()
       context.clearRect(0, 0, width, height)
+      for (let b = 0; b < buckets; b++) { bucketX[b].length = 0; bucketY[b].length = 0; bucketR[b].length = 0 }
       const list = samples.current ?? []
       for (let c = columns - 1, i = list.length - 1; c >= 0; c--) {
         const x = c * pitch + pitch / 2
@@ -315,22 +320,33 @@ function DotMatrix({ samples }: { samples: React.RefObject<Sample[]> }) {
         while (i > 0 && list[i].time > at) i--
         const sample = list[i]
         const level = sample && Math.abs(sample.time - at) < 120 ? sample.level : 0
-        // Ease each column toward its level so the readout settles rather than flickers.
         shown[c] += (Math.min(1, Math.pow(level, 0.9) * 1.25) - shown[c]) * 0.35
         const reach = shown[c] * (rows / 2)
         const fade = Math.min(1, 0.12 + (c / columns) * 1.25)
         for (let r = 0; r < rows; r++) {
           const distance = Math.abs(r - (rows - 1) / 2)
           const lit = distance <= reach - 0.15
-          const centre = distance === 0
-          const breath = centre ? 0.32 + 0.14 * Math.sin(now / 380 - c / 5) : 0
+          const breath = distance === 0 ? 0.32 + 0.14 * Math.sin(now / 380 - c / 5) : 0
           const alpha = lit ? fade * (1 - distance * 0.1) : Math.max(breath * fade, 0.09)
-          context.globalAlpha = alpha
-          context.fillStyle = '#fff'
-          context.beginPath()
-          context.arc(x, top + r * pitch, lit ? dot + 0.15 : dot, 0, Math.PI * 2)
-          context.fill()
+          const b = Math.max(0, Math.min(buckets - 1, Math.round(alpha * (buckets - 1))))
+          bucketX[b].push(x)
+          bucketY[b].push(top + r * pitch)
+          bucketR[b].push(lit ? dot + 0.15 : dot)
         }
+      }
+      context.fillStyle = '#fff'
+      for (let b = 0; b < buckets; b++) {
+        const xs = bucketX[b]
+        if (!xs.length) continue
+        const ys = bucketY[b], rs = bucketR[b]
+        context.globalAlpha = Math.max(0.08, b / (buckets - 1))
+        context.beginPath()
+        for (let k = 0; k < xs.length; k++) {
+          const x = xs[k], y = ys[k], rad = rs[k]
+          context.moveTo(x + rad, y)
+          context.arc(x, y, rad, 0, Math.PI * 2)
+        }
+        context.fill()
       }
       context.globalAlpha = 1
       frame = requestAnimationFrame(draw)

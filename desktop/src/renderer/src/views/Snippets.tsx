@@ -1,6 +1,6 @@
 import { AnimatePresence, motion } from 'motion/react'
 import { useMemo, useRef, useState } from 'react'
-import { CornerDownLeft, Pencil, Trash2, X } from 'lucide-react'
+import { Copy, CornerDownLeft, Pencil, Trash2, X } from 'lucide-react'
 import { SNIPPET_CHARS, SNIPPET_LIMIT, TRIGGER_CHARS, type Snippet } from '@shared/types'
 import { EmptyState, Highlight, useToast } from '../components/ui'
 import { gentle, smooth, snappy } from '../lib/motion'
@@ -26,6 +26,17 @@ export function SnippetsView({ snippets, search }: { snippets: Snippet[]; search
   const query = search.trim().toLocaleLowerCase()
   const shown = useMemo(() => snippets.filter((entry) => !query || entry.trigger.toLocaleLowerCase().includes(query)
     || entry.content.toLocaleLowerCase().includes(query)), [snippets, query])
+
+  const copySnippet = async (entry: Snippet) => {
+    const now = new Date()
+    const two = (n: number) => String(n).padStart(2, '0')
+    const date = [now.getFullYear(), two(now.getMonth() + 1), two(now.getDate())].join('-')
+    const time = [two(now.getHours()), two(now.getMinutes())].join(':')
+    try {
+      await api.copyText(entry.content.replaceAll('{{date}}', date).replaceAll('{{time}}', time))
+      toast('Snippet copied.')
+    } catch { toast('Couldn’t copy the snippet.') }
+  }
 
   const reset = () => { setEditing(null); setTrigger(''); setContent(''); setError('') }
 
@@ -94,7 +105,7 @@ export function SnippetsView({ snippets, search }: { snippets: Snippet[]; search
             <AnimatePresence mode="wait" initial={false}>
               <motion.p key={error ? 'error' : 'idle'} className={`teach-preview ${error ? 'error' : ''}`}
                 initial={{ opacity: 0, y: 4 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -4 }} transition={snappy}>
-                {error || 'Pasted exactly as saved: no cleanup, and nothing leaves this Mac.'}
+                {error || 'Use {{date}} for YYYY-MM-DD and {{time}} for local 24-hour time.'}
               </motion.p>
             </AnimatePresence>
             <span className="snippet-count">{content.length.toLocaleString()} / {SNIPPET_CHARS.toLocaleString()}</span>
@@ -128,6 +139,7 @@ export function SnippetsView({ snippets, search }: { snippets: Snippet[]; search
                     <span className="snippet-content selectable"><span><Highlight text={entry.content} query={search} /></span></span>
                   </div>
                   <div className="word-actions">
+                    <button type="button" className="icon-btn small" onClick={() => void copySnippet(entry)} aria-label={`Copy ${entry.trigger}`} title="Copy"><Copy size={13} /></button>
                     <button type="button" className="icon-btn small" onClick={() => edit(entry)} aria-label={`Edit ${entry.trigger}`} title="Edit"><Pencil size={13} /></button>
                     <button type="button" className="icon-btn small danger" onClick={() => void remove(entry)} aria-label={`Remove ${entry.trigger}`} title="Remove"><Trash2 size={13} /></button>
                   </div>

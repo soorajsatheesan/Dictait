@@ -165,7 +165,8 @@ export function Dither({ preset, field, value = 1, seed = '', mode = 'bayer', ce
 
   useEffect(() => {
     const element = canvas.current, box = host.current
-    const context = element?.getContext('2d')
+    // CPU-backed 2D buffer avoids allocating a WebKit GPUProcess Metal/IOSurface pool for static prints.
+    const context = element?.getContext('2d', { willReadFrequently: true })
     if (!element || !box || !context) return
     const h = hash(seed)
     const random = (slot: number) => (Math.imul(h ^ (slot * 0x9E3779B1), 0x85EBCA6B) >>> 0) / 4294967296
@@ -209,14 +210,17 @@ export function Dither({ preset, field, value = 1, seed = '', mode = 'bayer', ce
       // Whole device pixels per cell, so every edge is crisp.
       const size = Math.max(1, Math.round((cell ?? 2) * ratio))
       const columns = Math.ceil(deviceWidth / size), rows = Math.ceil(deviceHeight / size)
+      context.beginPath()
       for (let row = 0; row < rows; row++) {
         const thresholds = BAYER[row & 7]
         const y = (row + 0.5) * size / deviceHeight
+        const py = row * size
         for (let column = 0; column < columns; column++) {
           const tone = shape((column + 0.5) * size / deviceWidth, y, frame)
-          if (tone > thresholds[column & 7]) context.fillRect(column * size, row * size, size, size)
+          if (tone > thresholds[column & 7]) context.rect(column * size, py, size, size)
         }
       }
+      context.fill()
     }
 
     redraw.current = draw

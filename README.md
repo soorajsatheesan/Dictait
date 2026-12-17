@@ -57,7 +57,7 @@ Dictait opens with a short checklist, and each line ticks itself off:
 |---|---|
 | **Microphone** | Allow it once. Dictait listens during dictation or when you explicitly start a short mic test. |
 | **Paste where you type** | Turn Dictait on under Accessibility so it can paste at your cursor. Without it, your words wait on the clipboard for ⌘V. |
-| **Voice models** | Downloads Whisper Large v3 Turbo and a small Qwen model (about 3 GB, once), with live progress. After this, Dictait works offline. |
+| **Voice models** | Uses Parakeet Unified English 0.6B alone by default. Qwen loads only when grammar cleanup is enabled. Dictait checks `~/Library/Application Support/Dictait/models/` first, then T3 Code’s speech models, and downloads missing weights once. After this, Dictait works offline. |
 | **Try it** | Click into any text box, press ⌃ Space, say a sentence, press it again. |
 
 <p align="center"><img src="docs/images/setup.jpg" width="620" alt="The first-run setup checklist"></p>
@@ -79,7 +79,8 @@ Dictait checks GitHub for new releases now and then (**Settings → Updates**; y
 - **Edit by voice.** Select text in any app, press ⌃ Space and say what to change. Dictait rewrites the selection in place.
 - **Follows your cursor.** Finished text goes into whichever field is focused when transcription completes. Switch apps, threads or text boxes while Dictait is working and it pastes at your current cursor. If no text box is focused, your words stay on the clipboard for ⌘V.
 - **Fits where you’re typing.** Reads the sentence before your cursor (never saved, never in password fields) so names and flow match, and adapts to the app: a clear request in ChatGPT, Codex, Claude or Claude Code, casual in chat, polished in email, literal in code. In a browser, the tab decides.
-- **Learns your words.** Add names and terms in Vocabulary, or correct one once and Dictait offers to remember it.
+- **Voice snippets without cleanup.** Save a meeting link, signature or reply under a phrase in Snippets. Say “insert signature” mid-sentence or copy it from the card. Use `{{date}}` and `{{time}}` for the current local date and time. Standalone snippets skip Notes. Inline expansions are part of the surrounding dictation.
+- **Learns your words.** Add names and terms in Vocabulary. Separate alternate spellings in “Often heard as” with a vertical bar, e.g. `Truffa | Truff air`. Personal spellings apply even with cleanup off. The original transcript stays available.
 - **Long dictations.** Up to 30 minutes. Dictait transcribes in pieces at your natural pauses while you keep talking, so stopping only waits for the last few seconds.
 - **Paste it again.** ⌃ ⌥ V pastes your last dictation; the menu bar keeps the last ten.
 - **See where it lands.** The island shows your current app and confirms its name after a verified paste. Copied-text instructions stay visible for longer, with both paste shortcuts. Recording controls stay visible alongside live words; start and finish sounds can be switched off in Settings.
@@ -94,9 +95,9 @@ Dictait checks GitHub for new releases now and then (**Settings → Updates**; y
 
 | Role | Model | Notes |
 |---|---|---|
-| Speech (default) | [Whisper Large v3 Turbo, MLX](https://huggingface.co/mlx-community/whisper-large-v3-turbo) | English, Hindi and broad multilingual coverage |
-| Speech (optional) | [Parakeet TDT 0.6B v3, MLX](https://huggingface.co/mlx-community/parakeet-tdt-0.6b-v3) | Quick English and European languages; no Hindi |
-| Cleanup | [Qwen3.5 2B, 4-bit MLX](https://huggingface.co/mlx-community/Qwen3.5-2B-4bit) | Grammar, punctuation, fillers, spoken instructions |
+| Speech (optional) | [Whisper Large v3 Turbo, MLX](https://huggingface.co/mlx-community/whisper-large-v3-turbo) | English, Hindi and broad multilingual coverage |
+| Speech (default) | [Parakeet Unified English 0.6B, Q8](https://huggingface.co/handy-computer/parakeet-unified-en-0.6b-gguf) | English only |
+| Cleanup (optional) | [Qwen3.5 2B, 4-bit MLX](https://huggingface.co/mlx-community/Qwen3.5-2B-4bit) | Grammar, punctuation, fillers, spoken instructions |
 
 Models load once and stay warm in one worker process. On an M-series Mac a short sentence transcribes in under half a second and is cleaned up in well under a second.
 

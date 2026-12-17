@@ -5,7 +5,7 @@ body.hud { overflow: hidden; }
 
 .stage { position: fixed; inset: 0; display: flex; justify-content: center; align-items: flex-start; pointer-events: none; }
 
-.island { position: relative; background: #000; color: #fff; will-change: width, height; }
+.island { position: relative; background: #000; color: #fff; will-change: transform, opacity; }
 /* Inverse corners flare into the top edge only on notched screens while open. */
 .island.notched.open::before, .island.notched.open::after { content: ''; position: absolute; top: 0; width: 10px; height: 10px; pointer-events: none; }
 .island.notched.open::before { left: -10px; background: radial-gradient(circle at 0 100%, transparent 9.5px, #000 10px); }

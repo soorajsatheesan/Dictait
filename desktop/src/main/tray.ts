@@ -129,11 +129,11 @@ export class StatusMenu {
         label: 'Speech recognition', submenu: [
           { label: 'Whisper Turbo · fast multilingual', type: 'radio', enabled: editable, checked: settings.backend === 'whisper', click: set({ backend: 'whisper' }) },
           { label: 'Whisper Large · highest accuracy', type: 'radio', enabled: editable, checked: settings.backend === 'whisper-large', click: set({ backend: 'whisper-large' }) },
-          { label: 'Parakeet · English / European languages', type: 'radio', enabled: editable, checked: settings.backend === 'parakeet', click: set({ backend: 'parakeet' }) }
+          { label: 'Parakeet Unified English 0.6B', type: 'radio', enabled: editable, checked: settings.backend === 'parakeet', click: set({ backend: 'parakeet' }) }
         ]
       },
       {
-        label: 'Language', submenu: [
+        label: 'Language', enabled: settings.backend !== 'parakeet', submenu: [
           { label: 'Detect automatically', type: 'radio', checked: settings.language === 'auto', click: set({ language: 'auto' }) },
           { label: 'English · skip detection', type: 'radio', checked: settings.language === 'en', click: set({ language: 'en' }) },
           { label: 'Hindi', type: 'radio', enabled: settings.backend !== 'parakeet', checked: settings.language === 'hi', click: set({ language: 'hi' }) }

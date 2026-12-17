@@ -1,12 +1,17 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
-import { closeSync, existsSync, mkdirSync, openSync, statSync, unlinkSync } from 'node:fs'
-import { accessSync, constants } from 'node:fs'
+import { accessSync, closeSync, constants, createWriteStream, existsSync, mkdirSync, openSync, renameSync, rmSync, statSync, unlinkSync } from 'node:fs'
 import { join } from 'node:path'
-import { paths, SUPPORT } from './paths'
+import { findParakeetModel, MODELS, PARAKEET_FILE, paths, SUPPORT } from './paths'
 
 export type WorkerEvent = Record<string, unknown> & { event?: string }
 
-/** Persistent local MLX worker speaking JSON lines over pipes. No network port. */
+const PARAKEET_URL = `https://huggingface.co/handy-computer/parakeet-unified-en-0.6b-gguf/resolve/main/${PARAKEET_FILE}`
+
+/**
+ * Persistent local speech worker speaking JSON lines over pipes. No network port.
+ * Uses the zero-Python native Swift `dictait-speech` binary (linked to libtranscribe.dylib)
+ * for default Parakeet STT-only mode; falls back to `worker.py` for Whisper or Qwen cleanup.
+ */
 export class ModelWorker {
   onEvent: (event: WorkerEvent) => void = () => {}
   private process: ChildProcessWithoutNullStreams | null = null
@@ -15,31 +20,116 @@ export class ModelWorker {
   private generation = 0
 
   start(backend: string, cleanup: boolean, cleanupModel = 'fast'): void {
-    try { accessSync(paths.python, constants.X_OK) } catch {
-      throw new Error('The speech engine is missing. Reinstall Dictait, or run install-macos.sh from the source.')
+    const useNative = this.canUseNative(backend, cleanup)
+    if (!useNative) {
+      try { accessSync(paths.python, constants.X_OK) } catch {
+        throw new Error(
+          backend === 'parakeet' && !cleanup
+            ? 'The speech engine is missing. Reinstall Dictait, or run install-macos.sh from the source.'
+            : 'Whisper and grammar cleanup need the optional MLX Python runtime. Run `desktop/scripts/bundle-python.sh --mlx --user` or `./install-macos.sh --with-mlx`.'
+        )
+      }
+      if (!existsSync(paths.worker)) throw new Error('The model worker is missing. Reinstall Dictait.')
     }
-    if (!existsSync(paths.worker)) throw new Error('The model worker is missing. Reinstall Dictait.')
     const prior = this.stop()
     const token = this.generation
     const launch = () => {
       if (token !== this.generation) return
-      this.spawnWorker(backend, cleanup, cleanupModel, token)
+      if (useNative) void this.spawnNative(token)
+      else this.spawnPython(backend, cleanup, cleanupModel, token)
     }
     if (prior) void prior.then(launch)
     else launch()
   }
 
-  private spawnWorker(backend: string, cleanup: boolean, cleanupModel: string, token: number): void {
+  private canUseNative(backend: string, cleanup: boolean): boolean {
+    if (backend !== 'parakeet' || cleanup || process.env.DICTAIT_PYTHON_WORKER === '1') return false
+    if (!existsSync(paths.speech)) return false
+    try { accessSync(paths.speech, constants.X_OK) } catch { return false }
+    return Boolean(paths.nativeLib)
+  }
+
+  private openLog(): number {
     mkdirSync(SUPPORT, { recursive: true })
     const logPath = join(SUPPORT, 'worker.log')
-    // Bound logs across launches; audio and transcripts are never written here.
     try { if (statSync(logPath).size > 1_000_000) unlinkSync(logPath) } catch { /* no log yet */ }
     this.log = openSync(logPath, 'a')
+    return this.log
+  }
+
+  private async ensureParakeetModel(token: number): Promise<string> {
+    const existing = findParakeetModel()
+    if (existing) return existing
+    mkdirSync(MODELS, { recursive: true })
+    const dest = join(MODELS, PARAKEET_FILE)
+    const part = `${dest}.part`
+    this.onEvent({ event: 'status', message: 'Downloading Parakeet Unified English 0.6B…' })
+    const response = await fetch(PARAKEET_URL)
+    if (!response.ok || !response.body) {
+      throw new Error(`Could not download Parakeet Unified (${response.status}). Check your internet connection and try again.`)
+    }
+    const total = Number(response.headers.get('content-length')) || 731_357_568
+    const file = createWriteStream(part, { mode: 0o600 })
+    const reader = response.body.getReader()
+    let received = 0, reported = 0
+    try {
+      for (;;) {
+        if (token !== this.generation) throw new Error('Cancelled.')
+        const { done, value } = await reader.read()
+        if (done) break
+        if (!file.write(value)) {
+          await new Promise<void>((resolve, reject) => {
+            file.once('drain', resolve)
+            file.once('error', reject)
+          })
+        }
+        received += value.byteLength
+        if (received - reported > total / 100) {
+          reported = received
+          this.onEvent({ event: 'download', model: 'speech model', done: received, total })
+        }
+      }
+      await new Promise<void>((resolve, reject) => file.end((err?: Error | null) => (err ? reject(err) : resolve())))
+      renameSync(part, dest)
+      this.onEvent({ event: 'download', model: 'speech model', done: total, total })
+      return dest
+    } catch (error) {
+      await reader.cancel().catch(() => {})
+      file.destroy()
+      try { rmSync(part, { force: true }) } catch { /* ignore */ }
+      throw error
+    }
+  }
+
+  private async spawnNative(token: number): Promise<void> {
+    try {
+      const modelPath = await this.ensureParakeetModel(token)
+      if (token !== this.generation) return
+      const libPath = paths.nativeLib
+      if (!libPath) throw new Error('Native speech library (libtranscribe.dylib) not found.')
+      const logFd = this.openLog()
+      const child = spawn(paths.speech, ['--lib', libPath, '--model', modelPath], {
+        env: { ...process.env, DO_NOT_TRACK: '1' },
+        stdio: ['pipe', 'pipe', logFd]
+      }) as unknown as ChildProcessWithoutNullStreams
+      this.attach(child, token)
+    } catch (error) {
+      if (token !== this.generation) return
+      this.onEvent({ event: 'error', message: (error as Error).message })
+    }
+  }
+
+  private spawnPython(backend: string, cleanup: boolean, cleanupModel: string, token: number): void {
+    const logFd = this.openLog()
     const cleanupArgs = cleanup ? ['--cleanup-model', cleanupModel === 'accurate' ? 'accurate' : 'fast'] : ['--no-cleanup']
     const child = spawn(paths.python, ['-B', '-u', paths.worker, '--backend', backend, ...cleanupArgs], {
       env: { ...process.env, PYTHONUNBUFFERED: '1', PYTHONDONTWRITEBYTECODE: '1', PYTHONNOUSERSITE: '1', TOKENIZERS_PARALLELISM: 'false', HF_HUB_DISABLE_TELEMETRY: '1', DO_NOT_TRACK: '1' },
-      stdio: ['pipe', 'pipe', this.log]
+      stdio: ['pipe', 'pipe', logFd]
     }) as unknown as ChildProcessWithoutNullStreams
+    this.attach(child, token)
+  }
+
+  private attach(child: ChildProcessWithoutNullStreams, token: number): void {
     if (token !== this.generation) {
       child.stdin.end()
       child.kill('SIGTERM')
@@ -81,20 +171,20 @@ export class ModelWorker {
   stop(): Promise<void> | null {
     this.generation++
     const old = this.process
-    this.process = null // Suppress intentional termination callbacks.
+    this.process = null
     if (this.log !== null) { try { closeSync(this.log) } catch { /* already closed */ } this.log = null }
     if (old && old.exitCode === null) {
       const done = new Promise<void>((resolve) => {
         const finish = () => { clearTimeout(killer); resolve() }
         old.once('exit', finish)
         old.once('error', finish)
-        // Ensure the old MLX process releases unified memory before a replacement starts.
         const killer = setTimeout(() => {
           if (old.exitCode === null) old.kill('SIGKILL')
           resolve()
         }, 2000)
         killer.unref()
       })
+      try { old.stdin.write('{"command":"shutdown"}\n') } catch { /* ignore */ }
       old.stdin.end()
       old.kill('SIGTERM')
       this.exiting = done

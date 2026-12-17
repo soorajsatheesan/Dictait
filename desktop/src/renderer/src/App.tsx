@@ -1,21 +1,23 @@
 import { AnimatePresence, MotionConfig, motion } from 'motion/react'
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { RefreshCw } from 'lucide-react'
 import { DEFAULT_SHORTCUTS, shortcutKeys } from '@shared/shortcuts'
 import type { Section } from '@shared/types'
 import { Sidebar } from './components/Sidebar'
 import { SearchField, ToastProvider } from './components/ui'
 import { compact, wordCount } from './lib/format'
+import { visibleGraphSlice } from './lib/graph'
 import { smooth } from './lib/motion'
 import { api, useAppState, useArchive } from './lib/store'
-import { GraphView, visibleGraphSlice } from './views/Graph'
 import { NotesView } from './views/Notes'
-import { SettingsView } from './views/Settings'
-import { VocabularyView } from './views/Vocabulary'
-import { SnippetsView } from './views/Snippets'
-import { SetupView } from './views/Setup'
-import { PracticeView } from './views/Practice'
 import { CorrectionReview } from './components/CorrectionReview'
+
+const GraphView = lazy(() => import('./views/Graph').then((m) => ({ default: m.GraphView })))
+const SettingsView = lazy(() => import('./views/Settings').then((m) => ({ default: m.SettingsView })))
+const VocabularyView = lazy(() => import('./views/Vocabulary').then((m) => ({ default: m.VocabularyView })))
+const SnippetsView = lazy(() => import('./views/Snippets').then((m) => ({ default: m.SnippetsView })))
+const SetupView = lazy(() => import('./views/Setup').then((m) => ({ default: m.SetupView })))
+const PracticeView = lazy(() => import('./views/Practice').then((m) => ({ default: m.PracticeView })))
 
 const titles: Record<Section, string> = { notes: 'Notes', graph: 'Graph', vocabulary: 'Vocabulary', snippets: 'Snippets', settings: 'Settings', practice: 'Practice' }
 const placeholders: Partial<Record<Section, string>> = { notes: 'Search your dictations', graph: 'Find a term or note', vocabulary: 'Find a word', snippets: 'Find a snippet' }
@@ -50,11 +52,13 @@ export function App() {
   }, [go])
 
   const graphSummary = useMemo(() => {
+    if (section !== 'graph') return { terms: [] as typeof archive.terms, links: 0 }
     const { terms } = visibleGraphSlice(archive)
     const termIDs = new Set(terms.map((term) => term.id))
-    const links = archive.links.filter((link) => termIDs.has(link.source) && termIDs.has(link.target)).length
+    let links = 0
+    for (const link of archive.links) if (termIDs.has(link.source) && termIDs.has(link.target)) links++
     return { terms, links }
-  }, [archive])
+  }, [section, archive])
 
   // A graph opened from the menu starts on the busiest term visible in the graph.
   useEffect(() => {
@@ -62,9 +66,13 @@ export function App() {
   }, [section, graphSummary.terms]) // eslint-disable-line react-hooks/exhaustive-deps
 
   const stats = useMemo(() => {
-    const words = archive.notes.reduce((total, note) => total + wordCount(note.body), 0)
     const weekAgo = Date.now() - 7 * 86_400_000
-    const week = archive.notes.filter((note) => note.created >= weekAgo).reduce((total, note) => total + wordCount(note.body), 0)
+    let words = 0, week = 0
+    for (const note of archive.notes) {
+      const count = wordCount(note.body)
+      words += count
+      if (note.created >= weekAgo) week += count
+    }
     return { words, week }
   }, [archive.notes])
 
@@ -113,19 +121,21 @@ export function App() {
                   <NotesView shortcut={shortcutKeys(state?.settings.shortcuts.dictate ?? DEFAULT_SHORTCUTS.dictate)}
                     retryKeys={shortcutKeys(state?.settings.shortcuts.retryLast ?? DEFAULT_SHORTCUTS.retryLast)} recovered={state?.recovered ?? []} archive={archive} search={search} selected={selectedNote} onSelect={setSelectedNote} onOpenTerm={openTerm} onShowInGraph={showInGraph} />
                 )}
-                {section === 'graph' && (
-                  <GraphView archive={archive} search={search} selectedTerm={selectedTerm} selectedNote={selectedNote}
-                    onSelectTerm={setSelectedTerm} onSelectNote={setSelectedNote} onOpenInNotes={openInNotes} />
-                )}
-                {section === 'vocabulary' && state && <VocabularyView vocabulary={state.vocabulary} search={search} />}
-                {section === 'snippets' && state && <SnippetsView snippets={state.snippets} search={search} />}
-                {section === 'settings' && state && <SettingsView state={state} onPractice={() => go('practice')} />}
-                {section === 'practice' && state && <PracticeView state={state} />}
+                <Suspense fallback={null}>
+                  {section === 'graph' && (
+                    <GraphView archive={archive} search={search} selectedTerm={selectedTerm} selectedNote={selectedNote}
+                      onSelectTerm={setSelectedTerm} onSelectNote={setSelectedNote} onOpenInNotes={openInNotes} />
+                  )}
+                  {section === 'vocabulary' && state && <VocabularyView vocabulary={state.vocabulary} search={search} />}
+                  {section === 'snippets' && state && <SnippetsView snippets={state.snippets} search={search} />}
+                  {section === 'settings' && state && <SettingsView state={state} onPractice={() => go('practice')} />}
+                  {section === 'practice' && state && <PracticeView state={state} />}
+                </Suspense>
               </motion.div>
             </AnimatePresence>
           </main>
         </div>
-        <AnimatePresence>{state && !state.settings.setupDone && <SetupView key="setup" state={state} onPractice={() => go('practice')} />}</AnimatePresence>
+        <AnimatePresence>{state && !state.settings.setupDone && <Suspense fallback={null}><SetupView key="setup" state={state} onPractice={() => go('practice')} /></Suspense>}</AnimatePresence>
         {state?.correction && <CorrectionReview key={state.correction.id} draft={state.correction} learning={state.settings.learnCorrections} />}
       </ToastProvider>
     </MotionConfig>

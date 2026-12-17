@@ -1,5 +1,5 @@
 import { AnimatePresence, motion } from 'motion/react'
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Check, Copy, Waypoints } from 'lucide-react'
 import type { ArchivedNote, RecoveredRecording } from '@shared/types'
 import { EmptyState, Highlight, Keys, TermChip, useToast } from '../components/ui'
@@ -14,6 +14,11 @@ function filterNotes(notes: ArchivedNote[], search: string): ArchivedNote[] {
   return query ? notes.filter((note) => note.body.toLocaleLowerCase().includes(query)) : notes
 }
 
+type ListRow = { kind: 'head'; key: string; label: string } | { kind: 'note'; key: string; note: ArchivedNote }
+const EST_HEAD_H = 38
+const EST_NOTE_H = 112
+const OVERSCAN = 8
+
 export function NotesView({ archive, search, selected, onSelect, onOpenTerm, onShowInGraph, shortcut, retryKeys, recovered }: {
   archive: ArchiveModel; search: string; selected: string | null; onSelect: (id: string) => void
   onOpenTerm: (id: number) => void; onShowInGraph: (id: string) => void
@@ -26,8 +31,59 @@ export function NotesView({ archive, search, selected, onSelect, onOpenTerm, onS
 }) {
   const notes = useMemo(() => filterNotes(archive.notes, search), [archive.notes, search])
   const groups = useMemo(() => groupByDay(notes), [notes])
-  const current = notes.find((note) => note.id === selected) ?? notes[0]
+  const rows = useMemo<ListRow[]>(() => {
+    const out: ListRow[] = []
+    for (const group of groups) {
+      out.push({ kind: 'head', key: `h:${group.key}`, label: group.label })
+      for (const note of group.notes) out.push({ kind: 'note', key: note.id, note })
+    }
+    return out
+  }, [groups])
+  const current = useMemo(() => notes.find((note) => note.id === selected) ?? notes[0], [notes, selected])
   const list = useRef<HTMLDivElement>(null)
+  const heights = useRef(new Map<string, number>())
+  const [viewport, setViewport] = useState({ top: 0, height: 800 })
+
+  useEffect(() => {
+    const el = list.current
+    if (!el) return
+    let raf = 0
+    const sync = () => {
+      raf = 0
+      setViewport((prev) => (prev.top === el.scrollTop && prev.height === el.clientHeight ? prev : { top: el.scrollTop, height: el.clientHeight }))
+    }
+    const onScroll = () => { if (!raf) raf = requestAnimationFrame(sync) }
+    sync()
+    el.addEventListener('scroll', onScroll, { passive: true })
+    const ro = new ResizeObserver(onScroll)
+    ro.observe(el)
+    return () => { el.removeEventListener('scroll', onScroll); ro.disconnect(); if (raf) cancelAnimationFrame(raf) }
+  }, [])
+
+  const measure = useCallback((key: string, el: HTMLElement | null) => {
+    if (!el) return
+    const h = el.offsetHeight
+    if (h > 0 && heights.current.get(key) !== h) heights.current.set(key, h)
+  }, [])
+
+  const rowHeight = (row: ListRow) => heights.current.get(row.key) ?? (row.kind === 'head' ? EST_HEAD_H : EST_NOTE_H)
+  let totalH = 0
+  let startIdx = 0
+  let endIdx = rows.length
+  let topPad = 0
+  let started = false
+  const minY = Math.max(0, viewport.top - OVERSCAN * EST_NOTE_H)
+  const maxY = viewport.top + viewport.height + OVERSCAN * EST_NOTE_H
+  for (let i = 0; i < rows.length; i++) {
+    const h = rowHeight(rows[i])
+    if (!started && totalH + h >= minY) { startIdx = i; topPad = totalH; started = true }
+    totalH += h
+    if (started && totalH > maxY) { endIdx = i + 1; break }
+  }
+  let endY = totalH
+  for (let i = endIdx; i < rows.length; i++) endY += rowHeight(rows[i])
+  const bottomPad = Math.max(0, endY - totalH)
+  const visibleRows = rows.slice(startIdx, endIdx)
 
   // Arrow keys move through the list unless the user is typing or a modal overlay is open.
   useEffect(() => {
@@ -39,11 +95,21 @@ export function NotesView({ archive, search, selected, onSelect, onOpenTerm, onS
       if (!next) return
       event.preventDefault()
       onSelect(next.id)
-      list.current?.querySelector(`[data-note="${CSS.escape(next.id)}"]`)?.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
+      const existing = list.current?.querySelector(`[data-note="${CSS.escape(next.id)}"]`)
+      if (existing) {
+        existing.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
+      } else if (list.current) {
+        let offset = 0
+        for (const row of rows) {
+          if (row.key === next.id) break
+          offset += rowHeight(row)
+        }
+        list.current.scrollTo({ top: Math.max(0, offset - list.current.clientHeight / 3), behavior: 'smooth' })
+      }
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [notes, current, onSelect])
+  }, [notes, rows, current, onSelect])
 
   if (archive.loaded && archive.notes.length === 0) {
     return (
@@ -56,22 +122,20 @@ export function NotesView({ archive, search, selected, onSelect, onOpenTerm, onS
 
   return (
     <div className="notes">
-      <motion.div className="note-list" ref={list} layoutScroll role="listbox" aria-label="Dictations">
+      <div className="note-list" ref={list} role="listbox" aria-label="Dictations">
         {recovered.length > 0 && !search.trim() && <Recovered recordings={recovered} retryKeys={retryKeys} />}
-        {groups.map((group) => (
-          <section key={group.key} className="note-group">
-            <h3 className="eyebrow note-group-label">{group.label}</h3>
-            {group.notes.map((note) => (
-              <NoteRow key={note.id} note={note} active={note.id === current?.id} search={search} archive={archive} onSelect={() => onSelect(note.id)} />
-            ))}
-          </section>
-        ))}
+        {topPad > 0 && <div style={{ height: topPad }} aria-hidden />}
+        {visibleRows.map((row) => row.kind === 'head'
+          ? <h3 key={row.key} ref={(el) => measure(row.key, el)} className="eyebrow note-group-label">{row.label}</h3>
+          : <NoteRow key={row.key} note={row.note} active={row.note.id === current?.id} search={search} archive={archive} onSelect={onSelect} onMeasure={measure} />
+        )}
+        {bottomPad > 0 && <div style={{ height: bottomPad }} aria-hidden />}
         {notes.length === 0 && (
           <div className="note-list-empty">
             <p className="muted">Nothing matches “{search.trim()}”.</p>
           </div>
         )}
-      </motion.div>
+      </div>
       <div className="note-pane">
         <AnimatePresence mode="popLayout" initial={false}>
           {current && (
@@ -111,10 +175,13 @@ function Recovered({ recordings, retryKeys }: { recordings: RecoveredRecording[]
   )
 }
 
-function NoteRow({ note, active, search, archive, onSelect }: { note: ArchivedNote; active: boolean; search: string; archive: ArchiveModel; onSelect: () => void }) {
+const NoteRow = memo(function NoteRow({ note, active, search, archive, onSelect, onMeasure }: {
+  note: ArchivedNote; active: boolean; search: string; archive: ArchiveModel
+  onSelect: (id: string) => void; onMeasure: (key: string, el: HTMLElement | null) => void
+}) {
   const terms = note.terms.map((id) => archive.termsById.get(id)).filter(Boolean)
   return (
-    <button type="button" role="option" aria-selected={active} data-note={note.id} className={`note-row ${active ? 'active' : ''}`} onClick={onSelect}>
+    <button ref={(el) => onMeasure(note.id, el)} type="button" role="option" aria-selected={active} data-note={note.id} className={`note-row ${active ? 'active' : ''}`} onClick={() => onSelect(note.id)}>
       {active && <motion.span layoutId="note-active" className="note-active" transition={snappy} />}
       <span className="note-row-meta">
         <span>{timeLabel(note.created)}</span>
@@ -131,7 +198,7 @@ function NoteRow({ note, active, search, archive, onSelect }: { note: ArchivedNo
       )}
     </button>
   )
-}
+})
 
 export function NoteDetail({ note, archive, search = '', onOpenTerm, onShowInGraph, onOpenInNotes, compact = false }: {
   note: ArchivedNote; archive: ArchiveModel; search?: string; onOpenTerm: (id: number) => void

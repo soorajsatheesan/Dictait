@@ -14,7 +14,7 @@
     "test": "node --test tests/coordinator.test.cjs tests/shortcuts.test.cjs tests/hud.test.cjs tests/recorder.test.cjs tests/tray.test.cjs tests/updater.test.cjs",
     "test:focus": "node --test tests/native-focus.test.cjs",
     "helper": "bash scripts/build-helper.sh",
-    "package": "npm run helper && electron-vite build && electron-builder --mac dir --arm64"
+    "package": "npm run helper && bash scripts/bundle-stt.sh && electron-vite build && electron-builder --mac dir --arm64"
   },
   "devDependencies": {
     "@fontsource-variable/geist": "^5.3.0",

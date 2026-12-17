@@ -58,12 +58,18 @@ struct ClipboardSnapshot {
 
 func snapshotClipboard() -> ClipboardSnapshot {
     let board = NSPasteboard.general
+    let maxItemBytes = 4 * 1024 * 1024
+    let maxTotalBytes = 8 * 1024 * 1024
+    var totalBytes = 0
     let items: [[NSPasteboard.PasteboardType: Data]] = (board.pasteboardItems ?? []).compactMap { item in
         var map: [NSPasteboard.PasteboardType: Data] = [:]
         for type in item.types {
-            if let data = item.data(forType: type) {
-                map[type] = data
-            }
+            let raw = type.rawValue
+            if raw.contains("promise") || raw == "com.apple.pasteboard.promised-file-content-type" { continue }
+            guard totalBytes < maxTotalBytes, let data = item.data(forType: type) else { continue }
+            if data.count > maxItemBytes || totalBytes + data.count > maxTotalBytes { continue }
+            map[type] = data
+            totalBytes += data.count
         }
         return map.isEmpty ? nil : map
     }
@@ -232,10 +238,16 @@ func onScreenWindowBounds(_ window: AXUIElement?, _ pid: pid_t, in windows: [[St
 }
 
 private var appIcons: [pid_t: String] = [:]
+private var lastActiveIconPid: pid_t = 0
 
 /// Lightweight identity for the live indicator. Never reads text or remembers a field.
-func applicationInfo(_ pid: pid_t) -> [String: Any] {
+func applicationInfo(_ pid: pid_t, includeIcon: Bool = true) -> [String: Any] {
     guard let app = NSRunningApplication(processIdentifier: pid) else { return [:] }
+    let bundle = app.bundleIdentifier ?? ""
+    let name = app.localizedName ?? ""
+    if !includeIcon {
+        return ["app": bundle, "appName": name, "iconUnchanged": true]
+    }
     if appIcons[pid] == nil, let icon = app.icon,
        let cgImage = icon.cgImage(forProposedRect: nil, context: nil, hints: nil) {
         let size = 32
@@ -252,7 +264,7 @@ func applicationInfo(_ pid: pid_t) -> [String: Any] {
             }
         }
     }
-    return ["app": app.bundleIdentifier ?? "", "appName": app.localizedName ?? "", "icon": appIcons[pid] ?? ""]
+    return ["app": bundle, "appName": name, "icon": appIcons[pid] ?? ""]
 }
 
 func activeWindowInfo() -> [String: Any] {
@@ -260,7 +272,9 @@ func activeWindowInfo() -> [String: Any] {
     let element = AXIsProcessTrusted() ? focusedElement(windows: windows) : nil
     var pid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
     if let element { AXUIElementGetPid(element, &pid) }
-    var destination = applicationInfo(pid)
+    let unchanged = pid > 0 && pid == lastActiveIconPid && appIcons[pid] != nil
+    if pid > 0 && !unchanged { lastActiveIconPid = pid }
+    var destination = applicationInfo(pid, includeIcon: !unchanged)
     destination["editable"] = element.flatMap(editable) as Any? ?? NSNull()
     // Only return bounds if the window is actually on screen in the active Space, so a window
     // left open on Desktop 1 never pulls the HUD away from Desktop 2.
@@ -506,12 +520,14 @@ func isGone(_ element: AXUIElement?) -> Bool {
     return AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &role) == .invalidUIElement
 }
 
-/// Waits up to `seconds` for a condition, checking every 20 ms.
+/// Waits up to `seconds` for a condition, backing off from 5 ms to 20 ms.
 func wait(_ seconds: Double, until condition: () -> Bool) -> Bool {
     let deadline = Date().addingTimeInterval(seconds)
+    var step: useconds_t = 5_000
     while !condition() {
         if Date() >= deadline { return false }
-        usleep(20_000)
+        usleep(step)
+        if step < 20_000 { step = min(20_000, step * 2) }
     }
     return true
 }
@@ -549,25 +565,36 @@ func isFocused(_ element: AXUIElement, _ target: Place) -> Bool {
 /// ⌘V into the focused element at `range` (or its own cursor), then notes where the words
 /// landed for follow-ups. With `keepCursor`, a cursor the user had moved elsewhere in the same
 /// box goes back there afterwards. Restores the user's previous clipboard after verified paste.
-func paste(_ text: String, into element: AXUIElement?, of target: Place, at range: CFRange?, keepCursor: Bool = true) -> Bool {
-    guard let element, isFocused(element, target) else { return false }
-    let user = selectedRange(element)
+func paste(_ text: String, into element: AXUIElement?, of target: Place, at range: CFRange?, keepCursor: Bool = true, knownFocused: Bool = false, knownRange: CFRange?? = nil) -> Bool {
+    guard let element, knownFocused || isFocused(element, target) else { return false }
+    let user: CFRange? = knownRange ?? selectedRange(element)
+    var start = user
     if let range, user.map({ $0.location != range.location || $0.length != range.length }) ?? true {
         guard setSelectedRange(element, range) else { return false }
-        usleep(30_000)
+        usleep(20_000)
+        start = selectedRange(element)
     }
-    let start = selectedRange(element)
     let beforeCount = characterCount(element)
     let savedClipboard = snapshotClipboard()
     let pasteChangeCount = setClipboard(text)
-    // Setting the selection and clipboard can yield to the target app: verify again at ⌘V.
-    guard isFocused(element, target) else { return false }
+    if !knownFocused {
+        guard isFocused(element, target) else { return false }
+    }
     guard paste(pid: target.pid) else { return false }
     lastInsertion = nil
     guard let start else {
-        usleep(150_000) // Let ⌘V land before anything moves.
+        // Clipboard remains intact for 300 ms via scheduleClipboardRestore; no need to block 150 ms.
+        usleep(30_000)
         scheduleClipboardRestore(savedClipboard, expectedChangeCount: pasteChangeCount)
         return true
+    }
+    // Some custom editors/terminals expose a static {0,0} range and no AX text value at all.
+    // Check before polling so we never burn 800 ms waiting on an unreadable field.
+    let opaqueField = start.location == 0 && start.length == 0 && beforeCount == nil && wholeText(element) == nil
+    if opaqueField {
+        usleep(20_000)
+        scheduleClipboardRestore(savedClipboard, expectedChangeCount: pasteChangeCount)
+        return isFocused(element, target)
     }
     // The app handles ⌘V on its own time; cursor motion, length change, or matching text confirms it.
     var end: CFRange?
@@ -584,9 +611,7 @@ func paste(_ text: String, into element: AXUIElement?, of target: Place, at rang
         }
         return false
     }
-    // Some custom editors/terminals expose a static {0,0} range and no AX text value at all.
-    let opaqueField = start.location == 0 && start.length == 0 && beforeCount == nil && wholeText(element) == nil
-    guard acknowledged || selfTextMatches(text, element, start.location) || (opaqueField && isFocused(element, target)) else {
+    guard acknowledged || selfTextMatches(text, element, start.location) else {
         return false
     }
     scheduleClipboardRestore(savedClipboard, expectedChangeCount: pasteChangeCount)
@@ -620,8 +645,9 @@ func deliver(_ value: String) -> [String: Any] {
         if ok { scheduleClipboardRestore(saved, expectedChangeCount: changeCount) }
         return ["outcome": ok ? "pasted" : "failed"]
     }
-    if editable(element) == false { return ["outcome": "no-target"] }
-    guard editable(element) == true, let current = place(of: element) else {
+    let editKind = editable(element)
+    if editKind == false { return ["outcome": "no-target"] }
+    guard editKind == true, let current = place(of: element) else {
         lastInsertion = nil
         let saved = snapshotClipboard()
         let changeCount = setClipboard(value)
@@ -629,8 +655,9 @@ func deliver(_ value: String) -> [String: Any] {
         if ok { scheduleClipboardRestore(saved, expectedChangeCount: changeCount) }
         return ["outcome": ok ? "pasted" : "failed"]
     }
-    let verifiable = selectedRange(element) != nil
-    let pasted = paste(value, into: element, of: current, at: nil, keepCursor: false)
+    let currentRange = selectedRange(element)
+    let verifiable = currentRange != nil
+    let pasted = paste(value, into: element, of: current, at: nil, keepCursor: false, knownFocused: true, knownRange: .some(currentRange))
     return ["outcome": pasted ? "pasted" : "failed", "destination": pasted && verifiable ? applicationInfo(current.pid) : NSNull()]
 }
 
@@ -680,15 +707,52 @@ func audioNumber(_ object: AudioObjectID, _ selector: AudioObjectPropertySelecto
     return AudioObjectGetPropertyData(object, &address, 0, nil, &size, &value) == noErr ? value : nil
 }
 
-func inputs() -> [String: Any] {
+struct AudioInputDevice {
+    let id: AudioDeviceID
+    let name: String
+    let transport: String
+    let isDefault: Bool
+}
+
+private let inputsLock = NSLock()
+private var cachedInputs: [AudioInputDevice] = []
+private var inputsDirty = true
+private var inputsListenerInstalled = false
+
+func installAudioDeviceListener() {
+    inputsLock.lock()
+    defer { inputsLock.unlock() }
+    guard !inputsListenerInstalled else { return }
+    inputsListenerInstalled = true
+    let system = AudioObjectID(kAudioObjectSystemObject)
+    let invalidate: AudioObjectPropertyListenerBlock = { _, _ in
+        inputsLock.lock()
+        inputsDirty = true
+        inputsLock.unlock()
+    }
+    for selector in [kAudioHardwarePropertyDevices, kAudioHardwarePropertyDefaultInputDevice] {
+        var addr = AudioObjectPropertyAddress(mSelector: selector, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+        AudioObjectAddPropertyListenerBlock(system, &addr, nil, invalidate)
+    }
+}
+
+func enumerateInputDevices() -> [AudioInputDevice] {
+    inputsLock.lock()
+    if !inputsDirty && inputsListenerInstalled {
+        let copy = cachedInputs
+        inputsLock.unlock()
+        return copy
+    }
+    inputsLock.unlock()
+
     let system = AudioObjectID(kAudioObjectSystemObject)
     var address = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDevices, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
     var size: UInt32 = 0
-    guard AudioObjectGetPropertyDataSize(system, &address, 0, nil, &size) == noErr else { return ["devices": []] }
+    guard AudioObjectGetPropertyDataSize(system, &address, 0, nil, &size) == noErr else { return [] }
     var ids = [AudioDeviceID](repeating: 0, count: Int(size) / MemoryLayout<AudioDeviceID>.size)
-    guard AudioObjectGetPropertyData(system, &address, 0, nil, &size, &ids) == noErr else { return ["devices": []] }
+    guard AudioObjectGetPropertyData(system, &address, 0, nil, &size, &ids) == noErr else { return [] }
     let fallback = audioNumber(system, kAudioHardwarePropertyDefaultInputDevice) ?? 0
-    var devices: [[String: Any]] = []
+    var devices: [AudioInputDevice] = []
     for id in ids {
         var streams = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyStreamConfiguration, mScope: kAudioObjectPropertyScopeInput, mElement: kAudioObjectPropertyElementMain)
         var length: UInt32 = 0
@@ -711,9 +775,28 @@ func inputs() -> [String: Any] {
         case kAudioDeviceTransportTypeVirtual, kAudioDeviceTransportTypeAggregate: kind = "virtual"
         default: kind = "other"
         }
-        devices.append(["name": title, "transport": kind, "default": id == fallback])
+        devices.append(AudioInputDevice(id: id, name: title, transport: kind, isDefault: id == fallback))
     }
-    return ["devices": devices]
+    inputsLock.lock()
+    cachedInputs = devices
+    inputsDirty = false
+    inputsLock.unlock()
+    return devices
+}
+
+func resolveInputDevice(preferred: String?) -> AudioInputDevice? {
+    let devices = enumerateInputDevices()
+    if let preferred, !preferred.isEmpty {
+        let wanted = preferred.trimmingCharacters(in: .whitespaces).lowercased()
+        if let exact = devices.first(where: { $0.name.lowercased() == wanted }) { return exact }
+        if let prefix = devices.first(where: { $0.name.lowercased().hasPrefix(wanted) }) { return prefix }
+        if let sub = devices.first(where: { $0.name.lowercased().contains(wanted) }) { return sub }
+    }
+    return devices.first(where: { $0.isDefault }) ?? devices.first
+}
+
+func inputs() -> [String: Any] {
+    ["devices": enumerateInputDevices().map { ["name": $0.name, "transport": $0.transport, "default": $0.isDefault] }]
 }
 
 // MARK: - Hotkeys (press and release)
@@ -1357,15 +1440,28 @@ func registerShortcuts(_ keys: [[String: Any]]) -> [String: Bool] {
     return registered
 }
 
-/// Both kinds of shortcut report the same way: {"event":"hotkey","name","state":"down"|"up"|"cancel","at"}.
-func reportHotkey(_ name: String, _ state: String, _ at: Double) {
-    // Dispatch to axQueue so Carbon returns immediately and never stalls key-up delivery,
-    // while still guaranteeing down/up ordering and capturing focus before Electron acts.
-    axQueue.async {
-        var event: [String: Any] = ["event": "hotkey", "name": name, "state": state, "at": at]
-        if ["dictate", "learnCorrection"].contains(name), state == "down" { event["focus"] = focus() }
-        send(event)
+private var cachedSounds: [String: NSSound] = [:]
+
+func playNativeSound(_ name: String) {
+    guard name.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "_" || $0 == "-" }) else { return }
+    let sound: NSSound?
+    if let existing = cachedSounds[name] {
+        sound = existing
+    } else if let loaded = NSSound(contentsOfFile: "/System/Library/Sounds/\(name).aiff", byReference: true) {
+        loaded.volume = 0.6
+        cachedSounds[name] = loaded
+        sound = loaded
+    } else {
+        sound = nil
     }
+    sound?.stop()
+    sound?.play()
+}
+
+/// Both kinds of shortcut report the same way: {"event":"hotkey","name","state":"down"|"up"|"cancel","at"}.
+/// Never blocks hotkey delivery on Accessibility focus() (which can wait up to 250 ms and clip the first word).
+func reportHotkey(_ name: String, _ state: String, _ at: Double) {
+    send(["event": "hotkey", "name": name, "state": state, "at": at])
 }
 
 func handle(_ request: [String: Any]) {
@@ -1395,11 +1491,8 @@ func handle(_ request: [String: Any]) {
     send(reply)
 }
 
-func serve() -> Never {
-    let application = NSApplication.shared
-    application.setActivationPolicy(.accessory)
-    hotKeys.onEvent = { name, pressed, at in reportHotkey(name, pressed ? "down" : "up", at) }
-    modifierTrigger.onEvent = reportHotkey
+func installHelperObservers() {
+    installAudioDeviceListener()
     hotKeys.install()
     let workspace = NSWorkspace.shared
     if let front = workspace.frontmostApplication {
@@ -1438,6 +1531,24 @@ func serve() -> Never {
             modifierTrigger.releaseAll()
         }
     }
+}
+
+func serve() -> Never {
+    let application = NSApplication.shared
+    application.setActivationPolicy(.accessory)
+    NativeRecorder.shared.onLevel = { level, sendIPC in
+        NativeHUD.shared.pushLevel(level)
+        if sendIPC { send(["event": "recorder-level", "level": level]) }
+    }
+    NativeRecorder.shared.onPiece = { path, bytes, index in
+        send(["event": "recorder-piece", "path": path, "bytes": bytes, "index": index])
+    }
+    NativeRecorder.shared.onEnded = {
+        send(["event": "recorder-ended"])
+    }
+    hotKeys.onEvent = { name, pressed, at in reportHotkey(name, pressed ? "down" : "up", at) }
+    modifierTrigger.onEvent = reportHotkey
+    installHelperObservers()
     Thread {
         while let line = readLine() {
             guard let data = line.data(using: .utf8),
@@ -1452,6 +1563,37 @@ func serve() -> Never {
                 DispatchQueue.main.async {
                     send(["id": request["id"] ?? NSNull(), "screens": screens()])
                 }
+            } else if cmd == "capabilities" {
+                send(["id": request["id"] ?? NSNull(), "nativeHud": true, "nativeRecorder": true, "nativeSound": true])
+            } else if cmd == "sound" {
+                if let name = request["name"] as? String {
+                    DispatchQueue.main.async { playNativeSound(name) }
+                }
+            } else if cmd == "hud-update" {
+                DispatchQueue.main.async { NativeHUD.shared.update(request) }
+            } else if cmd == "hud-hide" {
+                DispatchQueue.main.async { NativeHUD.shared.hide() }
+            } else if cmd == "hud-reapply" {
+                DispatchQueue.main.async { NativeHUD.shared.reapplyWorkspacePolicy() }
+            } else if cmd == "recorder-start" {
+                let reqID = request["id"] ?? NSNull()
+                let device = request["device"] as? String
+                let monitor = (request["monitor"] as? Bool) ?? false
+                let session = (request["session"] as? String) ?? UUID().uuidString
+                let pendingDir = (request["pendingDir"] as? String) ?? NSTemporaryDirectory()
+                NativeRecorder.shared.start(device: device, monitor: monitor, session: session, pendingDir: pendingDir) { result in
+                    switch result {
+                    case .success(let name): send(["id": reqID, "ok": true, "device": name])
+                    case .failure(let err): send(["id": reqID, "ok": false, "error": err.localizedDescription])
+                    }
+                }
+            } else if cmd == "recorder-stop" {
+                let reqID = request["id"] ?? NSNull()
+                NativeRecorder.shared.stop { path, bytes, pieces in
+                    send(["id": reqID, "ok": true, "path": path ?? NSNull(), "bytes": bytes, "pieces": pieces])
+                }
+            } else if cmd == "recorder-cancel" {
+                NativeRecorder.shared.cancel()
             } else if cmd == "media" {
                 mediaQueue.async {
                     var reply = Media.handle(request)
@@ -1467,6 +1609,7 @@ func serve() -> Never {
                 axQueue.async { handle(request) }
             }
         }
+        NativeRecorder.shared.cancel()
         mediaQueue.sync { Media.releaseActiveHold() } // Always restore volume/mute/playback if Electron quits unexpectedly.
         exit(0) // Dictait quit or crashed: never linger.
     }.start()
@@ -1498,22 +1641,24 @@ func postTestKey(_ code: Int, _ modifiers: [String]) -> Int32 {
     return 0
 }
 
-switch CommandLine.arguments.dropFirst().first {
-case "serve": serve()
-case "paste": exit(paste() ? 0 : 2)
-case "focus": send(focus())
-case "inputs": send(inputs())
-case "screens":
-    let data = (try? JSONSerialization.data(withJSONObject: screens())) ?? Data("[]".utf8)
-    FileHandle.standardOutput.write(data)
-case "media":
-    let argument = CommandLine.arguments.dropFirst(2).first ?? "{}"
-    let request = (try? JSONSerialization.jsonObject(with: Data(argument.utf8))) as? [String: Any] ?? [:]
-    send(Media.handle(request))
-case "post-key":
-    let values = Array(CommandLine.arguments.dropFirst(2))
-    exit(postTestKey(Int(values.first ?? "") ?? 0, Array(values.dropFirst())))
-default:
-    FileHandle.standardError.write(Data("Usage: dictait-helper serve|paste|focus|inputs|screens|media|post-key\n".utf8))
-    exit(64)
+func runHelperCLI() {
+    switch CommandLine.arguments.dropFirst().first {
+    case "serve": serve()
+    case "paste": exit(paste() ? 0 : 2)
+    case "focus": send(focus())
+    case "inputs": send(inputs())
+    case "screens":
+        let data = (try? JSONSerialization.data(withJSONObject: screens())) ?? Data("[]".utf8)
+        FileHandle.standardOutput.write(data)
+    case "media":
+        let argument = CommandLine.arguments.dropFirst(2).first ?? "{}"
+        let request = (try? JSONSerialization.jsonObject(with: Data(argument.utf8))) as? [String: Any] ?? [:]
+        send(Media.handle(request))
+    case "post-key":
+        let values = Array(CommandLine.arguments.dropFirst(2))
+        exit(postTestKey(Int(values.first ?? "") ?? 0, Array(values.dropFirst())))
+    default:
+        FileHandle.standardError.write(Data("Usage: dictait-helper serve|paste|focus|inputs|screens|media|post-key\n".utf8))
+        exit(64)
+    }
 }

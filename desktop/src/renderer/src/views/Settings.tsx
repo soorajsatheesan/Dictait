@@ -64,18 +64,22 @@ export function SettingsView({ state, onPractice }: { state: AppState; onPractic
         <Group title="Speech" note={!editable ? 'Model choices unlock when Dictait is idle.' : undefined}>
           <div className="choice-cards three" role="radiogroup" aria-label="Speech model">
             <Choice active={settings.backend === 'whisper'} disabled={!editable} onClick={() => set({ backend: 'whisper' })}
-              title="Whisper Turbo" tag="Default" detail="Fast multilingual coverage, including Hindi." />
+              title="Whisper Turbo" detail="Fast multilingual coverage, including Hindi." />
             <Choice active={settings.backend === 'whisper-large'} disabled={!editable} onClick={() => set({ backend: 'whisper-large' })}
               title="Whisper Large" detail="Highest accuracy for accents, Hinglish and technical speech." />
             <Choice active={settings.backend === 'parakeet'} disabled={!editable} onClick={() => set({ backend: 'parakeet' })}
-              title="Parakeet" detail="Fastest English and European languages. No Hindi." />
+              title="Parakeet Unified" tag="Default" detail="English only · 0.6B" />
           </div>
           <MicrophoneRow value={settings.microphone} onChange={(value) => set({ microphone: value })} />
           <MicrophoneTest state={state} />
-          <Row title="Language" detail="Choosing English skips detection and avoids language switches.">
+          {settings.backend === 'parakeet' ? (
+            <Row title="Language" detail="Parakeet Unified uses English only.">
+              <span>English</span>
+            </Row>
+          ) : <Row title="Language" detail="Choosing English skips detection and avoids language switches.">
             <Segmented label="Language" value={settings.language} disabled={!editable} onChange={(value) => set({ language: value })}
-              options={[{ value: 'auto', label: 'Detect' }, { value: 'en', label: 'English' }, { value: 'hi', label: 'Hindi', disabled: settings.backend === 'parakeet', hint: 'Whisper only' }]} />
-          </Row>
+              options={[{ value: 'auto', label: 'Detect' }, { value: 'en', label: 'English' }, { value: 'hi', label: 'Hindi' }]} />
+          </Row>}
         </Group>
 
         <Group title="Writing">

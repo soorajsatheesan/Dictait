@@ -1,4 +1,4 @@
-import { app, net } from 'electron'
+import { app } from 'electron'
 import { execFile, spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { accessSync, constants, createWriteStream, mkdtempSync, rmSync } from 'node:fs'
@@ -61,7 +61,7 @@ export class Updater {
     if (this.busy || (quiet && !this.enabled())) return
     if (!quiet) this.report({ phase: 'checking', error: '' })
     try {
-      const response = await net.fetch(LATEST, { headers: { Accept: 'application/vnd.github+json', 'User-Agent': `Dictait/${app.getVersion()}` } })
+      const response = await fetch(LATEST, { headers: { Accept: 'application/vnd.github+json', 'User-Agent': `Dictait/${app.getVersion()}` } })
       if (response.status === 404) { this.report({ phase: 'current', checkedAt: Date.now(), version: '' }); return }
       if (!response.ok) throw new Error(`GitHub answered ${response.status}`)
       const json = await response.json() as { tag_name?: string; body?: string; assets?: { name: string; browser_download_url: string; size: number }[] }
@@ -102,7 +102,7 @@ export class Updater {
     try {
       this.report({ phase: 'downloading', progress: 0, error: '' })
       const digest = await this.download(release.dmg, image, release.size)
-      const sumsResponse = await net.fetch(release.sums)
+      const sumsResponse = await fetch(release.sums)
       if (!sumsResponse.ok) throw new Error(`could not fetch checksums (${sumsResponse.status})`)
       const sums = await sumsResponse.text()
       const expected = sums.split('\n').map((line) => line.trim().split(/\s+/)).find((parts) => parts.length >= 2 && parts[1].replace(/^\*/, '') === release.name)?.[0]
@@ -139,7 +139,7 @@ export class Updater {
 
   /** Streams the file to disk, reporting progress, and returns its SHA-256. */
   private async download(url: string, path: string, size: number): Promise<string> {
-    const response = await net.fetch(url)
+    const response = await fetch(url)
     if (!response.ok || !response.body) throw new Error(`the download failed (${response.status})`)
     const hash = createHash('sha256')
     const file = createWriteStream(path)
