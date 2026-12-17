@@ -78,6 +78,22 @@ jobs:
           pattern: '*-release'
           path: dist/release
           merge-multiple: true
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify Linux distribution on Ubuntu
+        env:
+          VERSION: ${{ needs.version.outputs.value }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libportaudio2 xvfb xauth python3-pyatspi
+          tar -xzf "dist/release/Dictait-$VERSION-linux.tar.gz" -C "$RUNNER_TEMP"
+          cd "$RUNNER_TEMP/dictait-linux"
+          test -x run_super_i.sh
+          test -x enable-autostart.sh
+          python -m pip install -r requirements.txt
+          xvfb-run -a python voice_shortcut.py --self-test
+          PYTHONPATH="$PWD:$GITHUB_WORKSPACE" xvfb-run -a python -m unittest discover -s "$GITHUB_WORKSPACE/windows/tests" -v
       - name: Verify all platform files and write checksums
         working-directory: dist/release
         env:
@@ -92,4 +108,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.version.outputs.value }}
         run: |
-          gh release create "v$VERSION" dist/release/* --repo "${{ github.repository }}" --target "$GITHUB_SHA" --title "Dictait $VERSION" --generate-notes --notes "Local dictation for macOS, Windows and Linux. Mac installs offer the update in Settings → Updates. Windows includes a portable app with first-run model setup; Linux includes the shortcut tool."
+          gh release create "v$VERSION" dist/release/* --repo "${{ github.repository }}" --target "$GITHUB_SHA" --title "Dictait $VERSION" --generate-notes --notes "Studio comes to macOS, Windows and Linux with multi-take drafts, prompt composition, project vocabulary, spelling suggestions and developer commands. Open Studio with Command+7 on Mac or Ctrl+7 on Windows and Linux. Choose Parakeet for live English transcription. The Apple Silicon Mac app is locally signed and uses native Parakeet by default. Optional Whisper and Qwen features require a separate MLX runtime. On Windows extract the entire ZIP. On Linux follow INSTALL.txt in the archive."

@@ -1,28 +1,32 @@
 #!/bin/bash
-# Register Super+I keybinding for Voice Shortcuts via gsettings (GNOME).
-# Run at login via autostart, or once manually.
+# Register only our own GNOME binding. Preserve unrelated custom shortcuts.
+set -e
 DIR="$(cd "$(dirname "$0")" && pwd)"
-CMD="$DIR/run_super_i.sh"
-PATH_ID="/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/custom99/"
-
-# Check for gsettings (GNOME)
-if ! command -v gsettings &>/dev/null; then
-  exit 0
+if ! command -v gsettings >/dev/null || ! gsettings list-schemas | grep -qx org.gnome.settings-daemon.plugins.media-keys; then
+    echo "Set Super+I to $DIR/run_super_i.sh in your desktop shortcut settings."
+    exit 0
 fi
+python3 - "$DIR/run_super_i.sh" <<'PY'
+import ast
+import shlex
+import subprocess
+import sys
 
-CURRENT="$(gsettings get org.gnome.settings-daemon.plugins.media-keys custom-keybindings 2>/dev/null)" || CURRENT="[]"
-# Ensure our path is in the list (idempotent)
-if [[ "$CURRENT" != *"custom99"* ]]; then
-  LIST="${CURRENT%\]}"
-  if [[ "$LIST" == "[" ]]; then
-    LIST="['$PATH_ID']"
-  else
-    LIST="$LIST, '$PATH_ID']"
-  fi
-  gsettings set org.gnome.settings-daemon.plugins.media-keys custom-keybindings "$LIST" 2>/dev/null || true
-fi
+schema = "org.gnome.settings-daemon.plugins.media-keys"
+key = "custom-keybindings"
+def settings(*args):
+    return subprocess.check_output(["gsettings", *args], text=True).strip()
 
-gsettings set org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:"$PATH_ID" name "Voice Shortcuts" 2>/dev/null || true
-gsettings set org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:"$PATH_ID" command "$CMD" 2>/dev/null || true
-gsettings set org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:"$PATH_ID" binding "<Super>i" 2>/dev/null || true
-exit 0
+current = settings("get", schema, key)
+bindings = ast.literal_eval(current.replace("@as ", "", 1))
+base = "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/"
+path = base + "dictait/"
+old = base + "custom99/"
+custom = schema + ".custom-keybinding:"
+if old in bindings and settings("get", custom + old, "command").strip("'") == sys.argv[1]:
+    path = old
+for prop, value in (("name","Dictait"), ("command",shlex.quote(sys.argv[1])), ("binding","<Super>i")):
+    settings("set", custom + path, prop, repr(value))
+if path not in bindings:
+    settings("set", schema, key, repr(bindings + [path]))
+PY

@@ -71,14 +71,13 @@ echo "› Packing $LINUX"
 cat > "$STAGE/INSTALL.txt" <<'TEXT'
 Dictait for Linux (Debian, Ubuntu, Mint; Wayland or X11)
 
-Super+I starts listening; Super+I again transcribes with Whisper on your computer and copies
-the text, ready for Ctrl+V. Nothing is sent anywhere.
+Press Super+I to start and again to stop. Recognition runs locally. Paste with Ctrl+V.
 
-  sudo apt install python3-venv portaudio19-dev wl-clipboard   # or xclip on X11
+  sudo apt install python3-venv python3-tk libportaudio2 wl-clipboard python3-pyatspi xdotool   # or xclip on X11
   python3 -m venv venv && ./venv/bin/pip install -r requirements.txt
   ./enable-autostart.sh
 
-The first dictation downloads the Whisper model once (about 1.5 GB).
+Open Dictait from the application menu. Choose Parakeet for streaming or Whisper for batch dictation and download the model once. Ctrl+7 opens Studio. On other desktops bind Super+I to run_super_i.sh.
 TEXT
 mkdir -p "$STAGE/logs"
 rm -f "$OUT/$LINUX"

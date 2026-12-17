@@ -1,1 +1,1 @@
-# Voice shortcuts: Super+I toggle → listen, transcribe (Whisper), clipboard.
+"""Local Windows and Linux dictation and Studio."""

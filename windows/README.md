@@ -1,17 +1,14 @@
 # Dictait for Windows
 
-A lightweight local dictation app for Windows 10 or later (64-bit x86). Whisper transcribes on your CPU and copies your words for Ctrl+V. Python is included in the ZIP; no account or subscription.
+Dictait runs on 64-bit Windows 10 and later. Extract the **whole** ZIP, including `_internal`, and open **Dictait.exe**. Windows must allow microphone access for desktop apps. Python is bundled.
 
-1. Download `Dictait-x.y.z-windows-x64.zip` from https://github.com/soorajsatheesan/Dictait/releases/latest.
-2. Extract the **entire** ZIP into a folder. Keep `Dictait.exe` and `_internal` together.
-3. Open `Dictait.exe`. Choose a voice model and click **Download model & finish setup**. Base is fastest (~150 MB), Small is balanced (~500 MB), Medium is more accurate (~1.5 GB). The download comes from Hugging Face; the setup indicator stays active while downloading and loading.
-4. Keep Dictait open. Press **Ctrl+Alt+Space** in any app to start recording and again to stop. Paste with **Ctrl+V**. The button in Dictait also works when another app owns the shortcut.
+1. In **Setup**, download Parakeet for streaming English (about 731 MB), or Whisper Base, Small or Medium for multilingual transcription on stop. After setup the model works offline.
+2. Keep Dictait open. Press **Ctrl+Alt+Space** twice to start and stop. Paste with **Ctrl+V**. Use the on-screen button if the shortcut is taken.
+3. Open **Studio** with **Ctrl+7**, choose Draft or a prompt section, and click Capture to collect multiple takes. Stop capture before returning to normal clipboard dictation.
+4. Add spellings in Vocabulary, e.g. `Suraj => Sooraj`. Import names under Projects or add `Atlas => user profile => UserProfile`. The matched title is sampled when recording starts. Snippets support `{{date}}`, `{{time}}` and `\n`.
+5. Enable phonetic matching, developer commands or correction suggestions in Setup. If learning is enabled, paste within five seconds and keep the same field focused while correcting the name. Dictait uses Windows UI Automation to check a supported non-password field after ten seconds. For unsupported apps, use Review edit in Dictation. Approve repeated changes before they affect future text.
 
-Allow desktop apps to use the microphone under Windows Settings → Privacy & security → Microphone. Recording stops after five minutes. Audio is deleted after transcription, including when transcription fails. Normal exit discards an unfinished recording.
-
-After the first model download, dictation works offline. Models and the chosen model setting live in `%LOCALAPPDATA%\Dictait`. Recordings and transcripts are not stored as notes. Only dictation text is copied to the Windows clipboard, so your Windows clipboard-history/sync settings apply.
-
-This Windows app currently provides speech-to-text and clipboard copying. Qwen cleanup, voice editing, the notes graph and automatic updates are Mac features. Use **Updates on GitHub** for Windows updates: extract the newer ZIP in a new folder, close the old app and run the new one. Cached models stay in place.
+Audio is held in memory for each take. Each take is limited to five minutes. The app saves models, rules, spelling pairs and Studio blocks in `%LOCALAPPDATA%\Dictait`. Windows clipboard history and sync settings apply. Updates on GitHub opens the releases page. Replace the app directory to update.
 
 ## Run from source
 

@@ -1,7 +1,10 @@
 #!/bin/bash
-# Bind to Super+I in GNOME Keyboard Shortcuts (Wayland).
-# First press: start listening. Second press: stop, transcribe (Whisper medium), copy to clipboard.
+# GNOME shortcut and application launcher share a single resident process.
+set -e
 DIR="$(cd "$(dirname "$0")" && pwd)"
 PY="$DIR/venv/bin/python3"
 [ -x "$PY" ] || PY=python3
+if [[ "$1" == --show ]]; then
+    exec "$PY" "$DIR/voice_shortcut.py"
+fi
 exec "$PY" "$DIR/voice_toggle.py"

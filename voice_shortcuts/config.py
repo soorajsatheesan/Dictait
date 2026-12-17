@@ -1,10 +1,12 @@
-"""Paths and settings."""
+"""Shared desktop runtime defaults."""
 import os
 from pathlib import Path
 
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
-LOG_DIR = PROJECT_ROOT / "logs"
-PID_FILE = PROJECT_ROOT / "voice_listener.pid"
+RATE = 16000
+MAX_SECONDS = 300
+IDLE_SECONDS = 180
 
-STT_BACKEND = os.environ.get("VOICE_STT_BACKEND", "whisper").strip().lower()
-WHISPER_MODEL = os.environ.get("VOICE_WHISPER_MODEL", "medium").strip().lower()
+
+def data_directory():
+    base = os.environ.get("LOCALAPPDATA") if os.name == "nt" else os.environ.get("XDG_DATA_HOME")
+    return Path(base or Path.home() / ".local" / "share") / "Dictait"

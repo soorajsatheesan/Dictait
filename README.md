@@ -13,7 +13,7 @@
 <p align="center">
   <a href="https://github.com/soorajsatheesan/Dictait/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/soorajsatheesan/Dictait?color=FF5B36&label=release"></a>
   <img alt="macOS 14+ on Apple Silicon" src="https://img.shields.io/badge/macOS-14%2B%20·%20Apple%20Silicon-151413">
-  <img alt="Windows and Linux lightweight apps" src="https://img.shields.io/badge/Windows%20%26%20Linux-local%20Whisper-151413">
+  <img alt="Windows and Linux Studio" src="https://img.shields.io/badge/Windows%20%26%20Linux-local%20speech-151413">
   <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-FF9456"></a>
 </p>
 
@@ -31,7 +31,7 @@
 | **Linux** (Debian, Ubuntu, Mint) | [Dictait for Linux (.tar.gz)](https://github.com/soorajsatheesan/Dictait/releases/latest) | [Linux version](#linux-version) |
 | **Windows** (10+, 64-bit x86) | [Dictait for Windows (.zip)](https://github.com/soorajsatheesan/Dictait/releases/latest) | [Windows setup](#windows-version) |
 
-The release workflow builds macOS, Windows and Linux downloads on GitHub’s servers, with a `SHA256SUMS.txt` beside the files. macOS has the full app; Windows and Linux are lighter Whisper tools. Source is available through [GitHub](https://github.com/soorajsatheesan/Dictait) or a [ZIP](https://github.com/soorajsatheesan/Dictait/archive/refs/heads/main.zip).
+The release workflow builds macOS, Windows and Linux downloads on GitHub’s servers, with a `SHA256SUMS.txt` beside the files. The Windows and Linux source includes Studio and live Parakeet. Existing downloads may predate these changes. Source is available through [GitHub](https://github.com/soorajsatheesan/Dictait) or a [ZIP](https://github.com/soorajsatheesan/Dictait/archive/refs/heads/main.zip).
 
 **Apple Silicon Mac (M1 or later), macOS 14 Sonoma or later.**
 
@@ -154,7 +154,8 @@ desktop/                   Electron app: TypeScript, React, Motion
   resources/brand/         The mark and app icon sources
 macos/backend/             The local MLX worker (speech, cleanup, memory); JSON over pipes, no ports
 macos/tests/               Worker and memory tests
-windows/                   Lightweight Windows app, model setup, global shortcut, portable ZIP
+windows/                   Windows launcher, desktop tests and portable ZIP
+voice_shortcuts/           Shared Windows and Linux desktop, native speech and Studio
 .github/workflows/         Mac checks, Windows packaging, and releases for all platforms
 release.sh                 Build the Mac disk image and Linux bundle
 install.sh                 Install the latest release (the one-line installer)
@@ -176,25 +177,34 @@ The app is signed locally (ad hoc) with a stable identity, so macOS keeps its pe
 
 ## Windows version
 
-A lightweight Whisper app for Windows 10 or later (64-bit x86). Download the Windows ZIP from the [latest release](https://github.com/soorajsatheesan/Dictait/releases/latest), extract the entire folder, and open **Dictait.exe**. Python is bundled. The first-run setup lets you download Base (~150 MB), Small (~500 MB) or Medium (~1.5 GB); after that, transcription works offline on your CPU.
-
-Keep Dictait open and press **Ctrl+Alt+Space** in any app to start and stop recording, then **Ctrl+V** to paste. The app button works if another app already uses that shortcut. Audio is deleted after transcription. Models and settings live in `%LOCALAPPDATA%\Dictait`.
-
-Windows currently supports dictation and clipboard copying. Qwen cleanup, voice editing, the notes graph and automatic updates are Mac features. **Updates on GitHub** opens the latest release; replace the extracted app folder to update, keeping your downloaded models. See [windows/README.md](windows/README.md) for setup and source instructions.
-
----
+On 64-bit Windows 10 or later, extract the entire Windows ZIP and run **Dictait.exe**. See [Windows instructions](windows/README.md) for running the current source. Open **Setup** to download a model. Use **Ctrl+Alt+Space** to start and stop recording, then **Ctrl+V** to paste. Models and settings are stored in `%LOCALAPPDATA%\Dictait`.
 
 ## Linux version
 
-A lighter, separate tool for Debian, Ubuntu and Mint on Wayland or X11: press **Super+I** to start listening and again to stop. Whisper runs on your computer and the text is copied for **Ctrl+V**.
+For Ubuntu, Debian or Mint with Python 3.10–3.13, run these commands from the extracted Linux directory or repository. On X11, install `xclip` in place of `wl-clipboard`.
 
 ```bash
-sudo apt install python3-venv portaudio19-dev wl-clipboard   # or xclip on X11
-python3 -m venv venv && ./venv/bin/pip install -r requirements.txt
+sudo apt install python3-venv python3-tk libportaudio2 wl-clipboard python3-pyatspi xdotool
+python3 -m venv venv
+./venv/bin/python -m pip install -r requirements.txt
 ./enable-autostart.sh
+./run_super_i.sh --show
 ```
 
-The first dictation downloads the Whisper model once. `register-shortcut.sh` binds Super+I; `run_super_i.sh` runs it by hand.
+The installer creates a Dictait launcher and registers **Super+I** in GNOME. Other desktops can bind that key to the absolute path of `run_super_i.sh`. Open the launcher again to show the resident app. Super+I starts or stops recording and **Ctrl+V** pastes. Models and settings use `$XDG_DATA_HOME/Dictait` or `~/.local/share/Dictait`. A previously cached Whisper Medium model can be reused.
+
+## Studio on Windows and Linux
+
+Choose **Parakeet** for local English streaming (about 731 MB), or **Whisper** for multilingual transcription on stop. After the model download, recognition works offline. Each take lasts up to five minutes. The app releases idle models after three minutes and queues audio during wake-up.
+
+- **Vocabulary** accepts one rule per line, e.g. `Suraj | Soorajj => Sooraj` or `Truffa => Truffaire`. Enable phonetic matching in Setup for nearby spellings of saved names.
+- **Projects** matches window titles, such as `Atlas => app coordinator => AppCoordinator`. Import names from a chosen source folder, review the lines and save. Set a project explicitly when a title is unavailable. Linux detection uses xdotool or AT-SPI, so coverage depends on the compositor and application.
+- **Developer mode** in Setup converts complete spoken commands such as “camel case user profile” or “localhost three thousand” to text. It never executes them.
+- **Studio** opens with **Ctrl+7**. Choose Draft or a prompt section and start capture. Takes append locally until you stop capture. Edit and save each section, then copy the draft or preview and copy the combined prompt. Draft is excluded from the prompt.
+- **Snippets** accepts `signature => Best regards,\nYour name`. Say “insert signature” in a sentence or “signature” alone. Use `{{date}}` and `{{time}}` for local timestamps.
+- **Correction learning** is opt-in. Paste within five seconds, edit one name and leave the same field focused for ten seconds. Windows UI Automation and Linux AT-SPI support varies by editor. You can also change a word in Dictation and choose **Review edit**. After two matching changes, approve or dismiss the suggestion. Disabling learning clears pending pairs.
+
+Audio stays in memory. Saved drafts, prompts, rules and pending spelling pairs persist locally in `studio.json`. Clipboard history and sync follow OS settings. The Mac-specific Notes graph, Qwen editing, automatic paste and in-app updater are separate features.
 
 ---
 

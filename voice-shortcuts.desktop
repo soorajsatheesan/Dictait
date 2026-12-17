@@ -1,8 +1,7 @@
 [Desktop Entry]
 Type=Application
-Name=Voice Shortcuts
-Comment=Register Super+I for voice dictation (Whisper → clipboard)
-Exec=/home/shadowvic/voice-shortcuts/register-shortcut.sh
-Hidden=false
-NoDisplay=false
-X-GNOME-Autostart-enabled=true
+Name=Dictait
+Comment=Offline dictation and Studio
+Exec=dictait --show
+Terminal=false
+Categories=Utility;Audio;
