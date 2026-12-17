@@ -1,16 +1,68 @@
 """Dictait desktop. All Tk operations run on the UI thread."""
+import os
 import queue
 import threading
 import tkinter as tk
-from tkinter import ttk, filedialog, messagebox
-import webbrowser
+from tkinter import ttk
 
 from .audio import Recording
 from .config import IDLE_SECONDS
 from .paste import copy_to_clipboard
 from .platforms import HOTKEY, WINDOWS, WindowsKeys, foreground_title, observe_paste
 from .studio import Studio, SECTIONS, project_rules
-from .stt import MODELS, SpeechEngine
+from .stt import MODELS, SpeechEngine, import_faster_whisper
+
+
+class EventQueue:
+    """Thread-safe queue with an optional POSIX wakeup pipe for zero-polling Tk loops."""
+    def __init__(self, notify=False):
+        self._q = queue.SimpleQueue()
+        self.read_fd = None
+        self._write_fd = None
+        if notify and os.name != "nt":
+            try:
+                r, w = os.pipe()
+                os.set_blocking(r, False)
+                os.set_blocking(w, False)
+                self.read_fd, self._write_fd = r, w
+            except OSError:
+                self.read_fd = self._write_fd = None
+
+    def put(self, item):
+        self._q.put(item)
+        fd = self._write_fd
+        if fd is not None:
+            try:
+                os.write(fd, b"\x01")
+            except OSError:
+                pass
+
+    def get_nowait(self):
+        return self._q.get_nowait()
+
+    def empty(self):
+        return self._q.empty()
+
+    def drain_signal(self):
+        fd = self.read_fd
+        if fd is None:
+            return
+        while True:
+            try:
+                if not os.read(fd, 4096):
+                    break
+            except OSError:
+                break
+
+    def close(self):
+        for attr in ("read_fd", "_write_fd"):
+            fd = getattr(self, attr)
+            if fd is not None:
+                setattr(self, attr, None)
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
 
 
 def editor(parent, height=6):
@@ -51,11 +103,14 @@ class App:
         self.root, self.instance = root, instance
         self.engine = SpeechEngine(directory)
         self.studio = Studio(self.engine.directory)
-        self.events = queue.Queue()
+        self.events = EventQueue(notify=not WINDOWS)
         self.state = "setup"
-        self.recording = self.keys = None
+        self.recording = self.keys = self.overlay = None
         self.cancel_watch = threading.Event()
         self.idle_timer = None
+        self._poll_timer = None
+        self._use_filehandlers = False
+        self._closed = False
         self.pending_start = False
         self.last = self.original = self.context = ""
         self.dropped = False
@@ -108,8 +163,17 @@ class App:
             button(row(page), "Save " + title.lower(), lambda k=key: self.save_rules(k))
         root.bind("<Control-Key-7>", lambda _: self.tabs.select(self.pages["Studio"]))
         if WINDOWS and not smoke:
-            self.keys = WindowsKeys(self.events)
-        self.root.after(60, self.poll)
+            self.keys = WindowsKeys(self.events, on_toggle=self.engine.warm_async)
+        if not WINDOWS and self.events.read_fd is not None and hasattr(root, "createfilehandler"):
+            try:
+                root.createfilehandler(self.events.read_fd, tk.READABLE, self._on_event_fd)
+                if self.instance is not None:
+                    root.createfilehandler(self.instance.sock, tk.READABLE, self._on_socket_fd)
+                self._use_filehandlers = True
+            except (tk.TclError, OSError, AttributeError):
+                self._use_filehandlers = False
+        if not self._use_filehandlers:
+            self._schedule_poll()
         if self.engine.is_downloaded(self.name()) and not smoke:
             self.setup(False)
         else:
@@ -136,7 +200,12 @@ class App:
             ttk.Checkbutton(page, text=title, variable=flag, command=lambda k=key: self.option(k)).pack(anchor="w", pady=3)
         label(page, "Try “function named get user details”, “file name app coordinator dot swift” or “margin sixteen pixels”. Dictait only types commands.")
         label(page, "Learning checks the focused editable field after copying, then checks again 10 seconds later. It keeps changed word pairs locally. Turning it off clears pending pairs. You can also review edits in Dictation.")
-        button(row(page), "Updates on GitHub", lambda: webbrowser.open("https://github.com/soorajsatheesan/Dictait/releases/latest"))
+        button(row(page), "Updates on GitHub", self._open_updates)
+
+    @staticmethod
+    def _open_updates():
+        import webbrowser
+        webbrowser.open("https://github.com/soorajsatheesan/Dictait/releases/latest")
 
     def dictation_page(self):
         page = self.pages["Dictation"]
@@ -195,6 +264,7 @@ class App:
         return self.save(**changes)
 
     def scan(self):
+        from tkinter import filedialog
         path = filedialog.askdirectory(title="Read source names locally for review")
         if not path:
             return
@@ -319,7 +389,7 @@ class App:
         if self.idle_timer is not None:
             self.root.after_cancel(self.idle_timer)
             self.idle_timer = None
-        if state == "ready":
+        if state == "ready" and IDLE_SECONDS > 0:
             self.idle_timer = self.root.after(IDLE_SECONDS * 1000, self.idle)
         self.state = state
         busy = state in ("recording", "processing", "loading")
@@ -329,6 +399,10 @@ class App:
         self.record.config(state="normal" if state in ("ready", "recording") else "disabled",
                            text=("Stop" if state == "recording" else "Start") + " · " + HOTKEY)
         self.status.set(message)
+        if not self._use_filehandlers and busy and self._poll_timer is not None:
+            self.root.after_cancel(self._poll_timer)
+            self._poll_timer = None
+            self._schedule_poll()
 
     def setup(self, allow_download=True):
         if self.state not in ("ready", "setup"):
@@ -370,14 +444,22 @@ class App:
                 self.transition("ready", "Microphone unavailable. Check permissions and the default input device.")
                 return
             if self.studio.data["projects"] and not self.studio.data["project"]:
-                self.context = foreground_title()
+                def fetch_context(rec=recording):
+                    title = foreground_title()
+                    rec.context = title
+                    self.events.put(("context", (rec, title)))
+                threading.Thread(target=fetch_context, daemon=True).start()
             if self.root.state() != "normal" or not self.root.focus_displayof():
-                self.overlay = tk.Toplevel(self.root)
-                self.overlay.overrideredirect(True)
-                self.overlay.attributes("-topmost", True)
-                self.overlay.geometry("+40+40")
-                ttk.Label(self.overlay, textvariable=self.status, padding=10).pack(fill="x")
-                ttk.Label(self.overlay, textvariable=self.live, wraplength=420, padding=10).pack(fill="x")
+                if self.overlay is None:
+                    self.overlay = tk.Toplevel(self.root)
+                    self.overlay.overrideredirect(True)
+                    self.overlay.attributes("-topmost", True)
+                    self.overlay.geometry("+40+40")
+                    ttk.Label(self.overlay, textvariable=self.status, padding=10).pack(fill="x")
+                    ttk.Label(self.overlay, textvariable=self.live, wraplength=420, padding=10).pack(fill="x")
+                else:
+                    self.overlay.deiconify()
+                    self.overlay.lift()
 
     def finish(self, recording, raw):
         if recording is not self.recording:
@@ -388,15 +470,15 @@ class App:
             except Exception:
                 pass
         self.recording = None
-        if getattr(self, "overlay", None):
-            self.overlay.destroy()
-            self.overlay = None
+        if self.overlay is not None:
+            self.overlay.withdraw()
         self.live.set("")
         self.transition("ready", "Transcription failed. Try again." if raw is None else "No speech detected.")
         if not raw:
             return
         self.original = raw
-        result = self.studio.render(raw, self.context)
+        context = self.context or getattr(recording, "context", "")
+        result = self.studio.render(raw, context)
         self.last = result
         write(self.result, result)
         if self.studio.capture:
@@ -415,66 +497,129 @@ class App:
         if self.dropped:
             self.status.set(self.status.get() + " Audio interrupted. Check for missing words.")
 
-    def poll(self):
-        try:
-            if self.instance:
-                command = self.instance.receive()
-                if command == b"toggle":
-                    self.toggle()
-                elif command == b"show":
-                    self.root.deiconify()
-                    self.root.lift()
-            while not self.events.empty():
+    def _schedule_poll(self):
+        if self._closed or self._use_filehandlers:
+            return
+        delay = 16 if self.state in ("recording", "processing", "loading") else 40
+        self._poll_timer = self.root.after(delay, self.poll)
+
+    def _on_event_fd(self, _fd, _mask):
+        self.events.drain_signal()
+        self._drain_events()
+
+    def _on_socket_fd(self, _fd, _mask):
+        self._drain_socket()
+        self._drain_events()
+
+    def _drain_socket(self):
+        if not self.instance or self._closed:
+            return
+        while True:
+            command = self.instance.receive()
+            if not command:
+                break
+            if command == b"toggle":
+                if self.state == "ready":
+                    self.engine.warm_async()
+                self.toggle()
+            elif command == b"show":
+                self.root.deiconify()
+                self.root.lift()
+
+    def _drain_events(self):
+        while not self._closed:
+            try:
                 event, value = self.events.get_nowait()
-                if event == "toggle":
-                    self.toggle()
-                elif event == "shortcut_error":
-                    self.record.config(text="Start dictation")
-                    self.status.set("Shortcut unavailable. Use the app button.")
-                elif event == "ready":
-                    self.transition("ready", "Ready · " + self.engine.model_name + " · " + HOTKEY)
-                    self.tabs.select(self.pages["Dictation"])
-                    if self.pending_start:
-                        self.pending_start = False
-                        self.toggle()
-                elif event == "setup_error":
+            except queue.Empty:
+                break
+            if event == "toggle":
+                self.toggle()
+            elif event == "shortcut_error":
+                self.record.config(text="Start dictation")
+                self.status.set("Shortcut unavailable. Use the app button.")
+            elif event == "ready":
+                self.transition("ready", "Ready · " + self.engine.model_name + " · " + HOTKEY)
+                self.tabs.select(self.pages["Dictation"])
+                if self.pending_start:
                     self.pending_start = False
-                    self.transition("setup", "Couldn’t load model. " + value)
-                    self.root.deiconify()
-                    self.tabs.select(self.pages["Setup"])
-                elif event == "preview" and value[0] is self.recording:
-                    self.live.set(value[1][-135:])
-                elif event == "limit" and value is self.recording and self.state == "recording":
                     self.toggle()
-                elif event == "audio_warning" and value is self.recording:
-                    self.dropped = True
-                elif event == "result":
-                    self.finish(*value)
-                elif event == "edit" and not value[0].is_set():
-                    if value[1] != value[2]:
-                        self.learn(value[1], value[2])
-                        self.last = ""
-                elif event == "rules":
-                    box = self.rules["projects"]
-                    box.insert("end", ("\n" if read(box) else "") + value)
-                    self.status.set("Review and save the imported rules." if value else "No matching project names.")
+            elif event == "setup_error":
+                self.pending_start = False
+                self.transition("setup", "Couldn’t load model. " + value)
+                self.root.deiconify()
+                self.tabs.select(self.pages["Setup"])
+            elif event == "context" and value[0] is self.recording:
+                self.context = value[1]
+            elif event == "preview" and value[0] is self.recording:
+                self.live.set(value[1][-135:])
+            elif event == "limit" and value is self.recording and self.state == "recording":
+                self.toggle()
+            elif event == "audio_warning" and value is self.recording:
+                self.dropped = True
+            elif event == "result":
+                self.finish(*value)
+            elif event == "edit" and not value[0].is_set():
+                if value[1] != value[2]:
+                    self.learn(value[1], value[2])
+                    self.last = ""
+            elif event == "rules":
+                box = self.rules["projects"]
+                box.insert("end", ("\n" if read(box) else "") + value)
+                self.status.set("Review and save the imported rules." if value else "No matching project names.")
+
+    def poll(self):
+        self._poll_timer = None
+        if self._closed:
+            return
+        try:
+            self._drain_socket()
+            self._drain_events()
         finally:
-            self.root.after(60, self.poll)
+            self._schedule_poll()
 
     def close(self):
         if self.state in ("recording", "processing"):
+            from tkinter import messagebox
             if not messagebox.askyesno("Dictait", "Discard the current recording and exit?"):
                 return
         if not self.save_block():
             return
         if any(read(box) != self.studio.data[key] for key, box in self.rules.items()) or self.project.get() != self.studio.data["project"]:
+            from tkinter import messagebox
             if not messagebox.askyesno("Dictait", "Discard unsaved rule changes?"):
                 return
+        self._closed = True
         self.cancel_watch.set()
+        if self.idle_timer is not None:
+            try:
+                self.root.after_cancel(self.idle_timer)
+            except tk.TclError:
+                pass
+            self.idle_timer = None
+        if self._poll_timer is not None:
+            try:
+                self.root.after_cancel(self._poll_timer)
+            except tk.TclError:
+                pass
+            self._poll_timer = None
+        if self._use_filehandlers and hasattr(self.root, "deletefilehandler"):
+            for handle in (self.events.read_fd, self.instance.sock if self.instance else None):
+                if handle is not None:
+                    try:
+                        self.root.deletefilehandler(handle)
+                    except (tk.TclError, OSError):
+                        pass
+        self.events.close()
         if self.keys:
             self.keys.close()
         if self.recording:
             self.recording.stop()
+        if self.overlay is not None:
+            try:
+                self.overlay.destroy()
+            except tk.TclError:
+                pass
+            self.overlay = None
         self.root.destroy()
 
 
@@ -482,25 +627,38 @@ def run(instance=None, toggle=False, smoke=False):
     import tempfile
     root = tk.Tk()
     if smoke:
-        import sounddevice
-        import faster_whisper
-        import transcribe_cpp
-        import numpy
-        import soxr
-        if WINDOWS:
-            import uiautomation
-        root.withdraw()
-        with tempfile.TemporaryDirectory() as folder:
-            app = App(root, directory=folder, smoke=True)
-            root.update()
-            app.capture()
-            assert app.studio.capture == "Draft"
-            app.capture()
-            app.close()
-        return
+        import traceback
+        try:
+            import sounddevice
+            fw = import_faster_whisper()
+            _ = fw.WhisperModel
+            import onnxruntime
+            _ = onnxruntime.InferenceSession
+            import transcribe_cpp
+            import numpy
+            import soxr
+            if WINDOWS:
+                import uiautomation
+            root.withdraw()
+            with tempfile.TemporaryDirectory() as folder:
+                app = App(root, directory=folder, smoke=True)
+                root.update()
+                app.capture()
+                if app.studio.capture != "Draft":
+                    raise AssertionError("Studio capture did not activate Draft")
+                app.capture()
+                app.close()
+            return
+        except Exception:
+            log = os.environ.get("DICTAIT_SMOKE_LOG")
+            if log:
+                with open(log, "w", encoding="utf-8") as out:
+                    traceback.print_exc(file=out)
+            raise
     try:
         app = App(root, instance)
     except (OSError, ValueError) as exc:
+        from tkinter import messagebox
         messagebox.showerror("Dictait", "Could not read local settings. " + str(exc))
         root.destroy()
         return

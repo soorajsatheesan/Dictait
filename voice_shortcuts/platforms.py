@@ -1,23 +1,24 @@
 """Desktop integration. Accessibility probes are opt-in and never inspect password fields."""
-import ctypes
 import os
 from pathlib import Path
 import socket
-import subprocess
 import sys
 import threading
 
 WINDOWS = sys.platform == "win32"
+WAYLAND = not WINDOWS and bool(os.getenv("WAYLAND_DISPLAY") or os.getenv("XDG_SESSION_TYPE") == "wayland")
 HOTKEY = "Ctrl+Alt+Space" if WINDOWS else "Super+I"
+_xdotool = False  # False = unresolved, None = missing, str = resolved path
 
 
 class WindowsKeys:
     """Keep WM_HOTKEY off Tk's message pump so it cannot swallow shortcuts."""
-    def __init__(self, events):
+    def __init__(self, events, on_toggle=None):
         self.thread_id = None
         self.ready = threading.Event()
 
         def listen():
+            import ctypes
             from ctypes import wintypes
             user = ctypes.windll.user32
             self.thread_id = ctypes.windll.kernel32.GetCurrentThreadId()
@@ -31,6 +32,11 @@ class WindowsKeys:
             try:
                 while user.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
                     if msg.message == 0x0312 and msg.wParam == 1:
+                        if on_toggle is not None:
+                            try:
+                                on_toggle()
+                            except Exception:
+                                pass
                         events.put(("toggle", None))
             finally:
                 user.UnregisterHotKey(None, 1)
@@ -41,6 +47,7 @@ class WindowsKeys:
     def close(self):
         self.ready.wait(1)
         if self.thread.is_alive() and self.thread_id:
+            import ctypes
             ctypes.windll.user32.PostThreadMessageW(self.thread_id, 0x0012, 0, 0)
             self.thread.join(1)
 
@@ -90,28 +97,37 @@ class LinuxInstance:
 
 
 def foreground_title():
+    global _xdotool
     if WINDOWS:
+        import ctypes
         user = ctypes.windll.user32
         user.GetForegroundWindow.restype = ctypes.c_void_p
         buf = ctypes.create_unicode_buffer(512)
         user.GetWindowTextW(ctypes.c_void_p(user.GetForegroundWindow()), buf, len(buf))
         return buf.value
-    try:
-        name = subprocess.check_output(["xdotool", "getactivewindow", "getwindowname"],
-                                       stderr=subprocess.DEVNULL, timeout=.4, text=True).strip()
-        if name:
-            return name
-    except (OSError, subprocess.SubprocessError, UnicodeError):
-        pass
+    if not WAYLAND:
+        if _xdotool is False:
+            import shutil
+            _xdotool = shutil.which("xdotool")
+        if _xdotool:
+            import subprocess
+            try:
+                name = subprocess.check_output([_xdotool, "getactivewindow", "getwindowname"],
+                                               stderr=subprocess.DEVNULL, timeout=.4, text=True).strip()
+                if name:
+                    return name
+            except (OSError, subprocess.SubprocessError, UnicodeError):
+                pass
     return (linux_probe("title") or [""])[0]
 
 
 def linux_probe(mode, start=0, size=0):
     # Use the distro's AT-SPI bindings even from an isolated speech venv.
     import json
+    import subprocess
     try:
         data = subprocess.check_output(
-            ["/usr/bin/python3", "-I", str(Path(__file__).with_name("atspi.py")), mode, str(start), str(size)],
+            ["/usr/bin/python3", "-I", "-B", str(Path(__file__).with_name("atspi.py")), mode, str(start), str(size)],
             stderr=subprocess.DEVNULL, timeout=1.5, text=True)
         return json.loads(data)
     except (OSError, ValueError, subprocess.SubprocessError):
@@ -134,7 +150,7 @@ def field(start, size):
         if len(value) > 100000:
             return None
         identity = (control.ProcessId, tuple(control.GetRuntimeId()))
-        return identity, start, len(value), value[start:start+size] if start >= 0 else value
+        return identity, start, len(value), value[start:start + size] if start >= 0 else value
 
 
 def observe_paste(expected, cancel, events):
@@ -151,7 +167,7 @@ def observe_paste(expected, cancel, events):
                 if value.count(expected) != 1:
                     continue
                 start = value.index(expected)
-                value = value[start:start+len(expected)]
+                value = value[start:start + len(expected)]
             if value == expected:
                 break
         else:

@@ -20,6 +20,15 @@ def main():
         raise SystemExit("Could not create the Dictait instance lock.")
     if kernel.GetLastError() == 183:
         kernel.CloseHandle(mutex)
+        user = ctypes.windll.user32
+        user.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+        user.FindWindowW.restype = wintypes.HWND
+        user.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+        user.SetForegroundWindow.argtypes = [wintypes.HWND]
+        hwnd = user.FindWindowW(None, "Dictait")
+        if hwnd:
+            user.ShowWindow(hwnd, 9)  # SW_RESTORE
+            user.SetForegroundWindow(hwnd)
         return
     try:
         run()

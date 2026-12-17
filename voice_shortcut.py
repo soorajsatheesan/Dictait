@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Open the resident Linux app, or toggle it from a desktop shortcut."""
 import sys
+from voice_shortcuts.config import data_directory
 from voice_shortcuts.platforms import LinuxInstance
-from voice_shortcuts.stt import data_directory
 
 
 def main(toggle=False):

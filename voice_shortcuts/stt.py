@@ -1,10 +1,15 @@
 """Local model storage and transcription, shared by Windows and Linux."""
+import gc
 import hashlib
+from importlib.util import find_spec
 import json
-import queue
 import os
 from pathlib import Path
+import queue
+import sys
 import tempfile
+import threading
+import types
 import wave
 from .config import MAX_SECONDS, RATE, data_directory
 
@@ -12,6 +17,83 @@ PARAKEET = "parakeet-unified-en-0.6b-Q8_0.gguf"
 DIGEST = "4b50b6dd862bf6e346929aaf4f5eaacec003bfa3f56462d6c874b41ef2f38795"
 MODELS = {"parakeet": "Parakeet · live English (~731 MB)", "base": "Base · fastest (~150 MB)", "small": "Small · balanced (~500 MB)",
           "medium": "Medium · more accurate (~1.5 GB)"}
+_INV_INT16 = 1.0 / 32768.0
+
+
+def _default_threads():
+    override = os.environ.get("DICTAIT_THREADS", "").strip()
+    if override.isdigit() and int(override) > 0:
+        return min(32, int(override))
+    cpus = os.cpu_count() or 4
+    # Avoid hyperthread oversubscription on desktop x86_64 while keeping 4 threads on 4-core/M-series CPUs.
+    return max(1, min(8, max(4, cpus // 2), cpus))
+
+
+def _trim_process_memory():
+    """Return freed C/C++ heap pages to the OS after unloading a speech model."""
+    gc.collect()
+    try:
+        import ctypes
+        if sys.platform.startswith("linux"):
+            libc = ctypes.CDLL("libc.so.6")
+            if hasattr(libc, "malloc_trim"):
+                libc.malloc_trim(0)
+        elif sys.platform == "win32":
+            kernel = ctypes.windll.kernel32
+            kernel.GetCurrentProcess.restype = ctypes.c_void_p
+            kernel.SetProcessWorkingSetSize.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t]
+            kernel.SetProcessWorkingSetSize(kernel.GetCurrentProcess(), ctypes.c_size_t(-1), ctypes.c_size_t(-1))
+    except Exception:
+        pass
+
+
+def _stamp_path(file):
+    return file.with_name(file.name + ".verified")
+
+
+def _is_verified(file, expected=None):
+    if expected is None:
+        expected = DIGEST
+    try:
+        st = file.stat()
+        stamp = json.loads(_stamp_path(file).read_text(encoding="utf-8"))
+        return stamp.get("sha256") == expected and stamp.get("size") == st.st_size and stamp.get("mtime_ns") == st.st_mtime_ns
+    except (OSError, ValueError, TypeError, AttributeError):
+        return False
+
+
+def _write_verified(file, digest):
+    try:
+        st = file.stat()
+        tmp = _stamp_path(file).with_suffix(".tmp")
+        tmp.write_text(json.dumps({"sha256": digest, "size": st.st_size, "mtime_ns": st.st_mtime_ns}), encoding="utf-8")
+        tmp.replace(_stamp_path(file))
+    except OSError:
+        pass
+
+
+def import_faster_whisper():
+    """Import faster_whisper without requiring PyAV/FFmpeg when omitted from lean bundles."""
+    if "faster_whisper" not in sys.modules and "av" not in sys.modules and find_spec("av") is None:
+        sys.modules["av"] = types.ModuleType("av")
+        import faster_whisper
+        import faster_whisper.audio as fw_audio
+        import faster_whisper.transcribe as fw_transcribe
+
+        def _decode_pcm_wav(input_file, sampling_rate=RATE, split_stereo=False):
+            import numpy as np
+            with wave.open(input_file, "rb") as src:
+                if src.getsampwidth() != 2 or src.getnchannels() != 1 or src.getframerate() != sampling_rate:
+                    raise RuntimeError("Install PyAV (av) to decode non-16kHz mono PCM audio.")
+                samples = np.frombuffer(src.readframes(src.getnframes()), dtype="<i2").astype(np.float32)
+                samples *= _INV_INT16
+                return (samples, samples) if split_stereo else samples
+
+        fw_audio.decode_audio = _decode_pcm_wav
+        fw_transcribe.decode_audio = _decode_pcm_wav
+        return faster_whisper
+    import faster_whisper
+    return faster_whisper
 
 
 class SpeechEngine:
@@ -20,6 +102,17 @@ class SpeechEngine:
         self.model = None
         self.model_name = None
         self.session = None
+        self._lock = threading.Lock()
+        self._warm_lock = threading.Lock()
+        self._warming = False
+
+    def _custom_parakeet(self):
+        custom = os.environ.get("DICTAIT_MODEL", "").strip()
+        if custom:
+            candidate = Path(custom).expanduser()
+            if candidate.is_file():
+                return candidate
+        return None
 
     def saved_model(self):
         try:
@@ -47,49 +140,102 @@ class SpeechEngine:
         return target
 
     def is_downloaded(self, name):
+        if name == "parakeet" and self._custom_parakeet() is not None:
+            return True
         path = self.model_path(name)
         if name == "parakeet":
             return (path / PARAKEET).is_file()
         return all((path / filename).is_file() for filename in ("model.bin", "config.json", "tokenizer.json"))
 
+    def warm_async(self):
+        """Pre-warm an unloaded model on a background thread (e.g. immediately on hotkey press)."""
+        name = self.model_name
+        if not name or self.model is not None:
+            return
+        with self._warm_lock:
+            if self._warming or self.model is not None:
+                return
+            self._warming = True
+
+        def work():
+            try:
+                with self._lock:
+                    if self.model is None and self.model_name == name:
+                        self._prepare_locked(name, allow_download=False)
+            except Exception:
+                pass
+            finally:
+                with self._warm_lock:
+                    self._warming = False
+
+        threading.Thread(target=work, daemon=True).start()
+
     def prepare(self, name, allow_download=False):
+        with self._lock:
+            self._prepare_locked(name, allow_download=allow_download)
+
+    def _prepare_locked(self, name, allow_download=False):
+        if self.model is not None and self.model_name == name:
+            return
         # A cached model is always opened by path, preventing a hidden network request offline.
         path = self.model_path(name)
         if not self.is_downloaded(name) and not allow_download:
             raise FileNotFoundError("Download a voice model in setup first.")
+        old_session, old_model = self.session, self.model
         session = None
         if name == "parakeet":
             from transcribe_cpp import Model, set_log_callback
             set_log_callback(None)
-            file = path / PARAKEET
-            if not file.is_file() or checksum(file) != DIGEST:
-                if not allow_download:
-                    raise ValueError("Please download Parakeet again.")
-                from huggingface_hub import hf_hub_download
-                hf_hub_download("handy-computer/parakeet-unified-en-0.6b-gguf", PARAKEET,
-                                local_dir=str(path), force_download=file.exists())
-                if checksum(file) != DIGEST:
-                    raise ValueError("Parakeet download did not match its checksum.")
+            custom = self._custom_parakeet()
+            if custom is not None:
+                file = custom
+            else:
+                file = path / PARAKEET
+                verified = file.is_file() and _is_verified(file)
+                if not verified:
+                    if not file.is_file() or checksum(file) != DIGEST:
+                        if not allow_download:
+                            raise ValueError("Please download Parakeet again.")
+                        from huggingface_hub import hf_hub_download
+                        hf_hub_download("handy-computer/parakeet-unified-en-0.6b-gguf", PARAKEET,
+                                        local_dir=str(path), force_download=file.exists())
+                        if checksum(file) != DIGEST:
+                            raise ValueError("Parakeet download did not match its checksum.")
+                    _write_verified(file, DIGEST)
             model = Model(str(file))
-            session = model.session(n_threads=max(1, min(4, os.cpu_count() or 4)))
+            session = model.session(n_threads=_default_threads())
         else:
             if not self.is_downloaded(name):
+                import_faster_whisper()
                 from faster_whisper.utils import download_model
                 download_model(name, output_dir=str(path))
-            from faster_whisper import WhisperModel
-            model = WhisperModel(str(path), device="cpu", compute_type="int8")
-        self.directory.mkdir(parents=True, exist_ok=True)
+            WhisperModel = import_faster_whisper().WhisperModel
+            kwargs = {"device": "cpu", "compute_type": "int8"}
+            override = os.environ.get("DICTAIT_THREADS", "").strip()
+            if override.isdigit() and int(override) > 0:
+                kwargs["cpu_threads"] = min(32, int(override))
+            model = WhisperModel(str(path), **kwargs)
         settings = self.directory / "settings.json"
-        temporary = settings.with_suffix(".tmp")
-        temporary.write_text(json.dumps({"model": name}), encoding="utf-8")
-        temporary.replace(settings)
+        if not settings.is_file() or self.saved_model() != name:
+            self.directory.mkdir(parents=True, exist_ok=True)
+            temporary = settings.with_suffix(".tmp")
+            temporary.write_text(json.dumps({"model": name}), encoding="utf-8")
+            temporary.replace(settings)
         self.session, self.model, self.model_name = session, model, name
+        if old_session is not None:
+            old_session.close()
+        if old_model is not None and old_session is not None:
+            old_model.close()
 
     def unload(self):
-        if self.session is not None:
-            self.session.close()
-            self.model.close()
-        self.model = self.session = None
+        with self._lock:
+            had_model = self.model is not None or self.session is not None
+            if self.session is not None:
+                self.session.close()
+                self.model.close()
+            self.model = self.session = None
+        if had_model:
+            _trim_process_memory()
 
     def decode(self, chunks, preview):
         """One owner per model session. None marks the last audio frame."""
@@ -101,7 +247,8 @@ class SpeechEngine:
             audio = b"".join(iter(chunks.get, None))
             if not audio:
                 return ""
-            samples = np.frombuffer(audio, dtype="<i2").astype(np.float32) / 32768
+            samples = np.frombuffer(audio, dtype="<i2").astype(np.float32)
+            samples *= _INV_INT16
             segments, _ = self.model.transcribe(samples, beam_size=1, vad_filter=True)
             return " ".join(s.text.strip() for s in segments if s.text.strip())
         from transcribe_cpp import ParakeetBufferedStreamOptions
@@ -112,14 +259,19 @@ class SpeechEngine:
             for frame in iter(chunks.get, None):
                 pending.extend(frame)
                 if len(pending) >= 16384:
-                    stream.feed(np.frombuffer(pending, dtype="<i2").astype(np.float32) / 32768)
+                    buf = np.frombuffer(pending, dtype="<i2").astype(np.float32)
+                    buf *= _INV_INT16
+                    update = stream.feed(buf)
                     pending.clear()
-                    current = stream.text().full
-                    if current != previous:
-                        preview(current)
-                        previous = current
+                    if update is None or getattr(update, "result_changed", True):
+                        current = stream.text().full
+                        if current != previous:
+                            preview(current)
+                            previous = current
             if pending:
-                stream.feed(np.frombuffer(pending, dtype="<i2").astype(np.float32) / 32768)
+                buf = np.frombuffer(pending, dtype="<i2").astype(np.float32)
+                buf *= _INV_INT16
+                stream.feed(buf)
             stream.finalize()
             return stream.text().full.strip()
 
@@ -149,8 +301,10 @@ class SpeechEngine:
 
 
 def checksum(path):
-    digest = hashlib.sha256()
     with path.open("rb") as src:
+        if hasattr(hashlib, "file_digest"):
+            return hashlib.file_digest(src, "sha256").hexdigest()
+        digest = hashlib.sha256()
         for block in iter(lambda: src.read(1024 * 1024), b""):
             digest.update(block)
-    return digest.hexdigest()
+        return digest.hexdigest()
