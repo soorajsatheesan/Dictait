@@ -5,20 +5,27 @@
 <h1 align="center">Dictait</h1>
 
 <p align="center">
-  <b>Talk. It types.</b> Private dictation for your Mac.<br>
-  Press <kbd>⌃</kbd> <kbd>Space</kbd> anywhere, talk, and clean text lands at your cursor.<br>
-  Speech recognition and cleanup run entirely on your Mac. No account, no cloud, no subscription.
+  <b>Think aloud. Stay in flow.</b> Private dictation that stays live when you switch apps.<br>
+  Press <kbd>⌃</kbd> <kbd>Space</kbd> in any app, check code or logs without stopping, and clean text lands at your cursor.<br>
+  Speech recognition and cleanup run entirely on your device. No account, no cloud, no subscription.
 </p>
 
 <p align="center">
-  <a href="https://github.com/soorajsatheesan/Dictait/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/soorajsatheesan/Dictait?color=FF5B36&label=release"></a>
-  <img alt="macOS 14+ on Apple Silicon" src="https://img.shields.io/badge/macOS-14%2B%20·%20Apple%20Silicon-151413">
-  <img alt="Windows and Linux Studio" src="https://img.shields.io/badge/Windows%20%26%20Linux-local%20speech-151413">
-  <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-FF9456"></a>
+  <a href="https://www.dictait.online"><img alt="Website" src="https://img.shields.io/badge/website-dictait.online-EDEDEE?labelColor=111113"></a>
+  <a href="https://github.com/soorajsatheesan/Dictait/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/soorajsatheesan/Dictait?color=222227&label=release&labelColor=111113"></a>
+  <img alt="macOS 14+ on Apple Silicon" src="https://img.shields.io/badge/macOS-14%2B%20·%20Apple%20Silicon-111113">
+  <img alt="Windows and Linux Studio" src="https://img.shields.io/badge/Windows%20%26%20Linux-Parakeet%20%2B%20Studio-111113">
+  <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-111113"></a>
 </p>
 
 <p align="center">
-  <img src="docs/images/hero.jpg" width="880" alt="The Dictait website: the Dictait mark in 3D above the words Talk. It types.">
+  <a href="https://www.dictait.online">
+    <img src="docs/images/hero.jpg" width="880" alt="Dictait website — Think aloud. Stay in flow. with the looping launch film">
+  </a>
+</p>
+
+<p align="center">
+  <a href="https://www.dictait.online"><b>Watch the 21-second launch film at dictait.online →</b></a>
 </p>
 
 ---
@@ -70,9 +77,10 @@ Dictait checks GitHub for new releases now and then (**Settings → Updates**; y
 
 ## What it does
 
-<p align="center"><img src="docs/images/island.jpg" width="620" alt="The Dictait island under the notch, showing the voice as a ribbon of light and the words as they are spoken"></p>
+<p align="center"><img src="docs/images/workflow.jpg" width="880" alt="Switch apps. Keep talking. Dictait stays live while moving between Claude and VS Code"></p>
 
-- **Dictate anywhere.** Tap ⌃ Space to start and again to finish, or hold for 1.2 seconds to enter hold-to-talk, then let go to finish. The island shows your progress into hold mode. The island drops from the notch, shows your voice and your words as you speak, then pastes clean, punctuated text at the cursor. If no text box has focus, the text is copied instead.
+- **Switch apps. Keep talking.** Built-in speech-to-text dies the second you click another window. Dictait stays live at the system level while you switch from Claude to VS Code to read an error or stack trace, then pastes clean text into whichever field is focused when you finish.
+- **Dictate anywhere.** Tap ⌃ Space to start and again to finish, or hold for 1.2 seconds to enter hold-to-talk, then let go to finish. The island drops from the notch, shows your live dot-matrix voice and words as you speak, then pastes clean, punctuated text at the cursor. If no text box has focus, the text is copied instead.
 - **Talk the way you talk.** “Scratch that” removes the sentence you just said. “New line” and “new paragraph” break the text. Self-corrections like “at five, no, at six” keep only what you meant.
 - **Say what you want.** End or start a dictation with “as bullet points”, “number these”, “summarize this”, “format this as an email”, “make this shorter” or “more formal”.
 - **Say “hey” to your note-taker.** Mid-dictation, “hey, make bullet points of that”, “hey, keep it quick” or “hey, put this in a table” applies to what you just said, and the instruction itself is never typed. Right after a paste, “hey, make that shorter” rewrites it in place, unless you’ve edited it since.
