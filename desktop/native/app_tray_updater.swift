@@ -502,9 +502,16 @@ final class DictaitAppDelegate: NSObject, NSApplicationDelegate {
 
     private func runHotkeyCheck(output: String) {
         var events: [String] = []
-        hotKeys.onEvent = { _, pressed, _ in events.append(pressed ? "down" : "up") }
+        let testKey: [String: Any] = ["name": "test", "code": 40, "modifiers": ["control", "option", "shift"]]
+        let escape: [String: Any] = ["name": "escape", "code": 53, "modifiers": [String]()]
+        hotKeys.onEvent = { name, pressed, _ in
+            guard name == "test" else { return }
+            events.append(pressed ? "down" : "up")
+            // Mirror recording startup, which adds Escape before the key is released.
+            _ = hotKeys.register(pressed ? [testKey, escape] : [testKey])
+        }
         hotKeys.install()
-        let reg = hotKeys.register([["name": "test", "code": 40, "modifiers": ["control", "option", "shift"]]])
+        let reg = hotKeys.register([testKey])
         axQueue.async {
             _ = postTestKey(40, ["control", "option", "shift"])
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {

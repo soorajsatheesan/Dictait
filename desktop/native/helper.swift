@@ -802,9 +802,13 @@ func inputs() -> [String: Any] {
 // MARK: - Hotkeys (press and release)
 
 final class HotKeys {
-    private var references: [EventHotKeyRef] = []
-    private var names: [UInt32: String] = [:]
-    private var codes: [UInt32: CGKeyCode] = [:]
+    private struct Chord: Equatable {
+        let name: String
+        let code: CGKeyCode
+        let modifiers: UInt32
+    }
+    private var references: [UInt32: EventHotKeyRef] = [:]
+    private var chords: [UInt32: Chord] = [:]
     private var held: [UInt32: CFAbsoluteTime] = [:]
     private var handler: EventHandlerRef?
     private var releaseWatcher: Timer?
@@ -829,7 +833,7 @@ final class HotKeys {
     }
 
     private func handle(_ id: UInt32, pressed: Bool, at: Double) {
-        guard let name = names[id] else { return }
+        guard let name = chords[id]?.name else { return }
         // Key auto-repeat sends repeated presses; report one down and one up.
         if pressed {
             guard held[id] == nil else { return }
@@ -861,9 +865,9 @@ final class HotKeys {
         let now = CFAbsoluteTimeGetCurrent()
         let wall = Date().timeIntervalSince1970 * 1000
         for (id, since) in held {
-            guard now - since > 0.25, let code = codes[id] else { continue }
+            guard now - since > 0.25, let code = chords[id]?.code else { continue }
             let stillDown = CGEventSource.keyState(.combinedSessionState, key: code) || CGEventSource.keyState(.hidSystemState, key: code)
-            if !stillDown, let name = names[id] {
+            if !stillDown, let name = chords[id]?.name {
                 held.removeValue(forKey: id)
                 onEvent(name, false, wall)
             }
@@ -875,22 +879,17 @@ final class HotKeys {
         let wall = Date().timeIntervalSince1970 * 1000
         for id in Array(held.keys) {
             held.removeValue(forKey: id)
-            if let name = names[id] { onEvent(name, false, wall) }
+            if let name = chords[id]?.name { onEvent(name, false, wall) }
         }
         stopWatcherIfIdle()
     }
 
     /// Registers [{name, code, modifiers: ["control", "option", "shift", "command"]}] and reports success per name.
     func register(_ keys: [[String: Any]]) -> [String: Bool] {
-        references.forEach { UnregisterEventHotKey($0) }
-        references = []
-        names = [:]
-        codes = [:]
-        held = [:]
-        stopWatcherIfIdle()
-        var result: [String: Bool] = [:]
+        var requested: [UInt32: Chord] = [:]
         for (index, key) in keys.enumerated() {
-            guard let name = key["name"] as? String, let code = key["code"] as? Int else { continue }
+            guard let name = key["name"] as? String, let code = key["code"] as? Int,
+                  let keyCode = CGKeyCode(exactly: code) else { continue }
             var modifiers: UInt32 = 0
             for modifier in key["modifiers"] as? [String] ?? [] {
                 switch modifier {
@@ -901,16 +900,33 @@ final class HotKeys {
                 default: break
                 }
             }
+            requested[UInt32(index + 1)] = Chord(name: name, code: keyCode, modifiers: modifiers)
+        }
+
+        // Recording adds Escape inside the dictation key-down handler. Keep
+        // unchanged registrations alive so their key-up events still arrive.
+        for (id, reference) in references where requested[id] != chords[id] {
+            UnregisterEventHotKey(reference)
+            references[id] = nil
+            chords[id] = nil
+            held[id] = nil
+        }
+        stopWatcherIfIdle()
+        var result: [String: Bool] = [:]
+        for id in requested.keys.sorted() {
+            guard let chord = requested[id] else { continue }
+            if references[id] != nil {
+                result[chord.name] = true
+                continue
+            }
             var reference: EventHotKeyRef?
-            let id = UInt32(index + 1)
-            let status = RegisterEventHotKey(UInt32(code), modifiers, EventHotKeyID(signature: 0x44494354, id: id),
+            let status = RegisterEventHotKey(UInt32(chord.code), chord.modifiers, EventHotKeyID(signature: 0x44494354, id: id),
                                              GetApplicationEventTarget(), 0, &reference)
             if status == noErr, let reference {
-                references.append(reference)
-                names[id] = name
-                codes[id] = CGKeyCode(code)
+                references[id] = reference
+                chords[id] = chord
             }
-            result[name] = status == noErr
+            result[chord.name] = references[id] != nil
         }
         return result
     }
