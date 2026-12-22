@@ -1,13 +1,13 @@
-// Native AVAudioEngine microphone capture inside dictait-helper.
+// Native microphone capture for Dictait and dictait-helper.
 // Replaces Chromium's Web Audio AudioContext/AudioWorklet & AudioService process,
-// converts hardware audio -> 16 kHz mono Float32 via Accelerate-backed AVAudioConverter,
+// requests 16 kHz mono Float32 directly from Core Audio,
 // feeds RMS levels straight into NativeHUD (zero IPC per frame), and writes WAV files
 // directly to Recovery/pending (zero multi-MB IPC copy through Electron).
 import Accelerate
-import AVFoundation
 import AudioToolbox
 import CoreAudio
 import Foundation
+import QuartzCore
 
 private let kRecRate: Double = 16_000
 private let kRecRateInt = 16_000
@@ -33,17 +33,14 @@ final class NativeRecorder {
     private let queue = DispatchQueue(label: "org.dictait.helper.recorder")
     private let ioQueue = DispatchQueue(label: "org.dictait.helper.recorder.io", qos: .userInitiated)
     private let lock = NSLock()
-    private var engine: AVAudioEngine?
-    private var converter: AVAudioConverter?
-    private var scratchBuf: AVAudioPCMBuffer?
-    private var configObserver: NSObjectProtocol?
+    private let captureQueue = DispatchQueue(label: "org.dictait.helper.recorder.capture", qos: .userInitiated)
+    private var inputQueue: AudioQueueRef?
     private var active = false
     private var monitor = false
     private var generation = 0
     private var cancelledGeneration = 0
     private var sessionID = ""
     private var pendingDir = ""
-    private var deviceName = ""
     private var samples: [Float] = []
     private var streamAccum: [Float] = []
     private var streamStarted = false
@@ -54,8 +51,6 @@ final class NativeRecorder {
     private var floor: Float = 0
     private var pieces = 0
     private var lastIpcLevelTime: CFTimeInterval = 0
-
-    private let targetFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: kRecRate, channels: 1, interleaved: false)!
 
     func start(device: String?, monitor: Bool, session: String, pendingDir: String, completion: @escaping (Result<String, Error>) -> Void) {
         queue.async { [weak self] in
@@ -90,40 +85,57 @@ final class NativeRecorder {
     }
 
     private func startInternal(device: String?, monitor: Bool, session: String, pendingDir: String) throws -> String {
-        let eng = AVAudioEngine()
-        let input = eng.inputNode
-        var chosenName = "macOS default microphone"
-        if let resolved = resolveInputDevice(preferred: device) {
-            chosenName = resolved.name
-            if let au = input.audioUnit, device != nil {
-                var devID = resolved.id
-                AudioUnitSetProperty(
-                    au,
-                    kAudioOutputUnitProperty_CurrentDevice,
-                    kAudioUnitScope_Global,
-                    0,
-                    &devID,
-                    UInt32(MemoryLayout<AudioDeviceID>.size)
-                )
-            }
-        }
-        let hwFormat = input.outputFormat(forBus: 0)
-        guard hwFormat.sampleRate > 0, hwFormat.channelCount > 0 else {
+        guard let resolved = resolveInputDevice(preferred: device) else {
             throw NSError(domain: "DictaitRecorder", code: 1, userInfo: [NSLocalizedDescriptionKey: "No microphone found. Check your input device in System Settings → Sound."])
         }
-        guard let conv = AVAudioConverter(from: hwFormat, to: targetFormat) else {
-            throw NSError(domain: "DictaitRecorder", code: 2, userInfo: [NSLocalizedDescriptionKey: "Could not configure microphone sample rate converter."])
+        func check(_ status: OSStatus) throws {
+            guard status == noErr else {
+                throw NSError(domain: NSOSStatusErrorDomain, code: Int(status), userInfo: [NSLocalizedDescriptionKey: "Could not start \(resolved.name). Check your microphone settings and try again."])
+            }
+        }
+
+        // Changing AVAudioEngine's input device can leave its tap on the old
+        // Bluetooth format (16 kHz vs 48 kHz) and raise a fatal exception.
+        // AudioQueue binds by UID and converts to our fixed PCM format itself.
+        var format = AudioStreamBasicDescription(mSampleRate: kRecRate, mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kAudioFormatFlagsNativeFloatPacked, mBytesPerPacket: 4, mFramesPerPacket: 1,
+            mBytesPerFrame: 4, mChannelsPerFrame: 1, mBitsPerChannel: 32, mReserved: 0)
+        var created: AudioQueueRef?
+        try check(AudioQueueNewInputWithDispatchQueue(&created, &format, 0, captureQueue) { [weak self] aq, buffer, _, _, _ in
+            let count = Int(buffer.pointee.mAudioDataByteSize) / MemoryLayout<Float>.stride
+            if count > 0 {
+                let samples = buffer.pointee.mAudioData.assumingMemoryBound(to: Float.self)
+                self?.handleBuffer(UnsafeBufferPointer(start: samples, count: count))
+            }
+            if AudioQueueEnqueueBuffer(aq, buffer, 0, nil) != noErr {
+                self?.inputStopped()
+            }
+        })
+        guard let aq = created else { throw NSError(domain: NSOSStatusErrorDomain, code: Int(kAudioQueueErr_CannotStart)) }
+        inputQueue = aq // stopInternal disposes it on every subsequent error.
+        if device != nil {
+            var address = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyDeviceUID,
+                mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+            var uid: Unmanaged<CFString>?
+            var size = UInt32(MemoryLayout.size(ofValue: uid))
+            try check(AudioObjectGetPropertyData(resolved.id, &address, 0, nil, &size, &uid))
+            guard let value = uid else { throw NSError(domain: NSOSStatusErrorDomain, code: Int(kAudioQueueErr_InvalidDevice)) }
+            defer { value.release() }
+            try check(AudioQueueSetProperty(aq, kAudioQueueProperty_CurrentDevice, &uid, size))
+        }
+        for _ in 0..<3 {
+            var buffer: AudioQueueBufferRef?
+            try check(AudioQueueAllocateBuffer(aq, 512 * format.mBytesPerFrame, &buffer))
+            guard let buffer else { throw NSError(domain: NSOSStatusErrorDomain, code: Int(kAudioQueueErr_InvalidBuffer)) }
+            try check(AudioQueueEnqueueBuffer(aq, buffer, 0, nil))
         }
 
         lock.lock()
-        self.engine = eng
-        self.converter = conv
         self.active = true
         self.monitor = monitor
         self.generation += 1
         self.sessionID = session
         self.pendingDir = pendingDir
-        self.deviceName = chosenName
         self.samples.removeAll(keepingCapacity: true)
         self.samples.reserveCapacity(monitor ? 0 : kRecRateInt * 32)
         self.streamAccum.removeAll(keepingCapacity: true)
@@ -139,58 +151,30 @@ final class NativeRecorder {
         self.lastIpcLevelTime = 0
         lock.unlock()
 
-        input.installTap(onBus: 0, bufferSize: 1024, format: hwFormat) { [weak self] buffer, _ in
-            self?.handleBuffer(buffer)
-        }
-        configObserver = NotificationCenter.default.addObserver(
-            forName: .AVAudioEngineConfigurationChange, object: eng, queue: nil
-        ) { [weak self] _ in
-            self?.queue.async {
-                guard let self, self.active else { return }
-                let stillRunning = self.engine?.isRunning ?? false
-                if !stillRunning {
-                    _ = self.stopInternal(discard: true)
-                    self.onEnded?()
-                }
-            }
-        }
-        eng.prepare()
-        try eng.start()
-        return chosenName
+        try check(AudioQueueAddPropertyListener(aq, kAudioQueueProperty_IsRunning, { context, aq, property in
+            guard let context else { return }
+            var running: UInt32 = 0
+            var size = UInt32(MemoryLayout<UInt32>.size)
+            guard AudioQueueGetProperty(aq, property, &running, &size) == noErr, running == 0 else { return }
+            let recorder = Unmanaged<NativeRecorder>.fromOpaque(context).takeUnretainedValue()
+            recorder.inputStopped()
+        }, Unmanaged.passUnretained(self).toOpaque()))
+        try check(AudioQueueStart(aq, nil))
+        return resolved.name
     }
 
-    private func handleBuffer(_ buffer: AVAudioPCMBuffer) {
+    private func inputStopped() {
         lock.lock()
-        guard active, let conv = converter else { lock.unlock(); return }
+        let gen = generation
         lock.unlock()
-
-        let ratio = kRecRate / buffer.format.sampleRate
-        let outCap = AVAudioFrameCount(max(64, ceil(Double(buffer.frameLength) * ratio) + 32))
-        let outBuf: AVAudioPCMBuffer
-        if let existing = scratchBuf, existing.frameCapacity >= outCap {
-            existing.frameLength = 0
-            outBuf = existing
-        } else {
-            guard let created = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: max(outCap, 2048)) else { return }
-            scratchBuf = created
-            outBuf = created
+        queue.async { [weak self] in
+            guard let self, self.active, self.generation == gen else { return }
+            self.stopInternal(discard: true)
+            self.onEnded?()
         }
+    }
 
-        var consumed = false
-        var err: NSError?
-        let status = conv.convert(to: outBuf, error: &err) { _, outStatus in
-            if consumed {
-                outStatus.pointee = .noDataNow
-                return nil
-            }
-            consumed = true
-            outStatus.pointee = .haveData
-            return buffer
-        }
-        guard status != .error, err == nil, outBuf.frameLength > 0, let ch = outBuf.floatChannelData?[0] else { return }
-        let count = Int(outBuf.frameLength)
-        let block = UnsafeBufferPointer(start: ch, count: count)
-
+    private func handleBuffer(_ block: UnsafeBufferPointer<Float>) {
         lock.lock()
         guard active else { lock.unlock(); return }
         let isMonitor = monitor
@@ -319,13 +303,10 @@ final class NativeRecorder {
 
     @discardableResult
     private func stopInternal(discard: Bool) -> (path: String?, bytes: Int, pieces: Int, streamTail: [Float]) {
-        if let obs = configObserver {
-            NotificationCenter.default.removeObserver(obs)
-            configObserver = nil
-        }
-        if let eng = engine {
-            eng.inputNode.removeTap(onBus: 0)
-            eng.stop()
+        if let aq = inputQueue {
+            // Synchronous disposal drains callbacks before we consume the final samples.
+            AudioQueueDispose(aq, true)
+            inputQueue = nil
         }
         lock.lock()
         let wasActive = active
@@ -355,9 +336,6 @@ final class NativeRecorder {
         active = false
         streamStarted = false
         if discard { cancelledGeneration = generation }
-        engine = nil
-        converter = nil
-        scratchBuf = nil
         samples.removeAll(keepingCapacity: false)
         streamAccum.removeAll(keepingCapacity: false)
         levelAccum.removeAll(keepingCapacity: false)
