@@ -49,6 +49,7 @@ final class NativeRecorder {
     private var quietSamples = 0
     private var voicedSamples = 0
     private var floor: Float = 0
+    private var minimumSpeechRMS: Float = 0.004
     private var pieces = 0
     private var lastIpcLevelTime: CFTimeInterval = 0
 
@@ -147,6 +148,8 @@ final class NativeRecorder {
         self.quietSamples = 0
         self.voicedSamples = 0
         self.floor = 0
+        // Allow 6 dB quieter speech on the built-in mic in quiet rooms.
+        self.minimumSpeechRMS = resolved.transport == "builtin" ? 0.002 : 0.004
         self.pieces = 0
         self.lastIpcLevelTime = 0
         lock.unlock()
@@ -204,9 +207,12 @@ final class NativeRecorder {
             if sendIPC { lastIpcLevelTime = now }
             pendingLevels.append((lvl, sendIPC))
 
+            guard !isMonitor else { continue }
+            // Use the same noise estimate for streaming and saved audio.
+            floor = (floor == 0 || rms < floor) ? rms : floor + (rms - floor) * 0.002
+            let quiet = rms < min(0.025, max(minimumSpeechRMS, floor * 2.8))
             if hasStream {
                 if !streamStarted {
-                    let quiet = rms < min(Float(0.025), max(Float(0.004), (floor == 0 || rms < floor ? rms : floor + (rms - floor) * 0.002) * 2.8))
                     if !quiet || hadVoice {
                         streamStarted = true
                         let keep = min(samples.count, Int(kRecRate * kRecPreroll) + 512)
@@ -223,7 +229,7 @@ final class NativeRecorder {
                 }
             }
 
-            if !isMonitor, let cut = considerCutLocked(length: 512, rms: rms) {
+            if let cut = considerCutLocked(length: 512, quiet: quiet) {
                 piecesToWrite.append(cut)
             }
         }
@@ -262,9 +268,7 @@ final class NativeRecorder {
         }
     }
 
-    private func considerCutLocked(length: Int, rms: Float) -> ([Float], Int, String, String)? {
-        floor = (floor == 0 || rms < floor) ? rms : floor + (rms - floor) * 0.002
-        let quiet = rms < min(Float(0.025), max(Float(0.004), floor * 2.8))
+    private func considerCutLocked(length: Int, quiet: Bool) -> ([Float], Int, String, String)? {
         if quiet {
             quietSamples += length
         } else {
